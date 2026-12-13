@@ -31,6 +31,11 @@ type Surface struct {
 	// of an app ever share, which renderers open once: a handle's number
 	// may name another texture once closed.
 	NativeID uint64
+	// AdapterLUID identifies the producing DXGI device. OnSharedError is
+	// called on the render thread with the destination adapter and nil for
+	// a mismatch, or an error for a failed import. It must not block.
+	AdapterLUID   uint64
+	OnSharedError func(uint64, error)
 }
 
 // SurfaceFormat is the pixel format of a Surface.

@@ -3,6 +3,7 @@
 package d3d11
 
 import (
+	"errors"
 	"unsafe"
 
 	"github.com/egoist/mygo/internal/scene"
@@ -40,6 +41,7 @@ type sharedTexture struct {
 
 // videoState is what the renderer keeps of frames of video.
 type videoState struct {
+	luid    uint64
 	device1 uintptr // ID3D11Device1, for OpenSharedResource1
 	shared  map[uint64]*sharedTexture
 	// acquired are the keyed mutexes the frame being drawn holds, released
@@ -102,22 +104,37 @@ func (r *Renderer) chromaView(img *scene.Image) uintptr {
 // decoder writes it again after the frame's reads.
 func (r *Renderer) sharedView(s *scene.Surface) uintptr {
 	v := &r.video
+	if s.OnSharedError != nil {
+		if v.luid == 0 {
+			v.luid = adapterInfo(r.device).luid
+		}
+		if v.luid != 0 && s.AdapterLUID != 0 && s.AdapterLUID != v.luid {
+			s.OnSharedError(v.luid, nil)
+			return 0
+		}
+	}
+	report := func(reason string) uintptr {
+		if s.OnSharedError != nil {
+			s.OnSharedError(v.luid, errors.New(reason))
+		}
+		return 0
+	}
 	t := v.shared[s.NativeID]
 	if t == nil {
 		if v.device1 == 0 && failed(call(r.device, 0, uintptr(unsafe.Pointer(&iidID3D11Device1)), uintptr(unsafe.Pointer(&v.device1)))) {
 			v.device1 = 0
-			return 0
+			return report("d3d11: ID3D11Device1 unavailable")
 		}
 		t = &sharedTexture{}
 		if failed(call(v.device1, devOpenSharedResource1, s.Native, uintptr(unsafe.Pointer(&iidID3D11Texture2D)), uintptr(unsafe.Pointer(&t.tex)))) {
-			return 0
+			return report("d3d11: OpenSharedResource1 failed")
 		}
 		if failed(call(t.tex, 0, uintptr(unsafe.Pointer(&iidIDXGIKeyedMutex)), uintptr(unsafe.Pointer(&t.mutex)))) ||
 			failed(call(r.device, devCreateShaderResourceView, t.tex, 0, uintptr(unsafe.Pointer(&t.srv)))) {
 			free(&t.mutex)
 			free(&t.srv)
 			free(&t.tex)
-			return 0
+			return report("d3d11: shared texture mutex or view unavailable")
 		}
 		if v.shared == nil {
 			v.shared = map[uint64]*sharedTexture{}
@@ -126,7 +143,10 @@ func (r *Renderer) sharedView(s *scene.Surface) uintptr {
 	}
 	if t.lastFrame != r.frame || !v.holds(t.mutex) {
 		hr := call(t.mutex, keyedAcquireSync, 0, acquireTimeout)
-		if failed(hr) || hr == waitTimeout {
+		if hr != 0 && hr != waitTimeout {
+			return report("d3d11: AcquireSync failed")
+		}
+		if hr == waitTimeout {
 			return 0
 		}
 		v.acquired = append(v.acquired, t.mutex)

@@ -125,3 +125,28 @@ func newSharedTexture(t *testing.T, dev, ctx uintptr, w, h int, pix []byte) uint
 	}
 	return handle
 }
+
+func TestSharedTextureFeedback(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	r, err := New(hiddenWindow(t, 64, 48))
+	if err != nil {
+		t.Skip(err)
+	}
+	defer r.Release()
+	id := adapterInfo(r.device).luid
+	if id == 0 {
+		t.Fatal("missing DXGI adapter LUID")
+	}
+	var got uint64
+	var cause error
+	s := &scene.Surface{Native: ^uintptr(0), NativeID: 1, AdapterLUID: id + 1,
+		OnSharedError: func(luid uint64, err error) { got, cause = luid, err }}
+	if r.sharedView(s) != 0 || got != id || cause != nil {
+		t.Fatalf("mismatch: %x %v", got, cause)
+	}
+	s.AdapterLUID = id
+	if r.sharedView(s) != 0 || got != id || cause == nil {
+		t.Fatal("invalid texture did not report an import error")
+	}
+}

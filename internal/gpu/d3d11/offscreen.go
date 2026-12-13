@@ -184,22 +184,32 @@ func (f *Frames) Software() bool { return f.r.warp }
 
 // Name returns the description of the adapter, as "NVIDIA GeForce RTX 4070".
 func (f *Frames) Name() string {
+	desc := adapterInfo(f.r.device)
+	return syscall.UTF16ToString(desc.name[:])
+}
+
+type adapterDesc struct {
+	name   [128]uint16
+	ids    [4]uint32
+	memory [3]uintptr
+	luid   uint64
+}
+
+func adapterInfo(device uintptr) (desc adapterDesc) {
 	var dxgiDev, adapter uintptr
-	if failed(call(f.r.device, 0, uintptr(unsafe.Pointer(&iidIDXGIDevice)), uintptr(unsafe.Pointer(&dxgiDev)))) {
-		return ""
+	if failed(call(device, 0, uintptr(unsafe.Pointer(&iidIDXGIDevice)), uintptr(unsafe.Pointer(&dxgiDev)))) {
+		return
 	}
 	defer free(&dxgiDev)
 	if failed(call(dxgiDev, dxgiDevGetAdapter, uintptr(unsafe.Pointer(&adapter)))) {
-		return ""
+		return
 	}
 	defer free(&adapter)
-	// DXGI_ADAPTER_DESC begins with its description, in 128 WCHARs.
-	var desc [512]byte
-	const adapterGetDesc = 8
-	if failed(call(adapter, adapterGetDesc, uintptr(unsafe.Pointer(&desc[0])))) {
-		return ""
+
+	if failed(call(adapter, 8, uintptr(unsafe.Pointer(&desc)))) {
+		return adapterDesc{}
 	}
-	return syscall.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&desc[0])), 128))
+	return
 }
 
 // Draw draws s whole, and copies it for Read.
