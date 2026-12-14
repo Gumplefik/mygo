@@ -167,7 +167,7 @@ func (l *linearImage) blend(p []byte, op *scene.Op, lx, ly, sx, sy float32) bool
 	j := i + 4*l.w
 	p01, p11 := l.pix[j:j+8:j+8], l.pix[j+4:j+8:j+8]
 	var c [4]float32
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		top := float32(p00[i])*(1-tx) + float32(p10[i])*tx
 		bot := float32(p01[i])*(1-tx) + float32(p11[i])*tx
 		c[i] = (top*(1-ty) + bot*ty) / 255
@@ -509,15 +509,16 @@ func (r *renderer) transformedGlyphs(op *scene.Op) {
 					blend(p, a, cov)
 					continue
 				}
-				contrast, boost := r.s.Text.Contrast, float32(0)
-				if g.Thin {
+				text := r.s.Text.Of(&g)
+				contrast, boost := text.Contrast, float32(0)
+				if g.Thin && !g.Shape {
 					boost = scene.ThinBoost
 				}
 				if g.Subpixel {
 					a[0] = (a[0] + a[1] + a[2]) / 3
-					contrast = r.s.Text.SubpixelContrast
+					contrast = text.SubpixelContrast
 				}
-				coverage := scene.TextCoverage(a[0], unpremul(tint), contrast, boost, r.s.Text.GammaRatios)
+				coverage := scene.TextCoverage(a[0], unpremul(tint), contrast, boost, text.GammaRatios)
 				blend(p, tint, cov*coverage)
 			}
 		}

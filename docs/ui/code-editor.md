@@ -223,6 +223,11 @@ st.OnInput = func(ev editor.InputEvent) bool {
 - `Whitespace` (`WhitespaceSelection`, `WhitespaceNone`, `WhitespaceAll`,
   `WhitespaceTrailing`, `WhitespaceBoundary`).
 - `WrapGuides` (e.g. `[]int{80, 100}`) and `NoIndentGuides`.
+- `NoStickyScroll`: by default the header lines of the scopes around the
+  view's top, five at most, stay there as it scrolls, as VS Code's sticky
+  scroll; clicking one brings its line into the text. Brackets make the
+  scopes, or indentation in a language of `IndentScopes`, as Python and
+  YAML.
 - `ReadOnly`, `Placeholder`, `Label`, `NoAutoClose`, `NoFolding`,
   `NoActiveLine`, `NoScrollPastEnd`, `ScrollMargin` (3 when zero; negative
   removes margin).
@@ -249,7 +254,25 @@ st.OnInput = func(ev editor.InputEvent) bool {
 - `CursorShape` (`CursorBar`, `CursorBlock`, `CursorUnderline`, `CursorNone`).
 - `DiffBase` (`*editor.Buffer`) shows added/changed/deleted markers in the
   gutter (Cmd+F8 next change, Cmd+Alt+Z revert change).
+- `ChangeColumn` keeps room for those markers while `DiffBase` is not set, so
+  the text stays put when a base read after the file arrives.
 - `ContextMenu func(m *ui.Menu)` appends custom items to the context menu.
+
+## Minimap
+
+`editor.Minimap(st)` shows the text of an editor's `State` small beside it,
+in the colors of its syntax, with the rows in view lit. It has a row for
+each row of the editor, so wrapped lines and folds match. A text taller
+than it scrolls in it with the editor. A click brings the row clicked to
+the top of the view; a drag or the wheel scrolls. Assistive technology
+reads the editor and leaves the minimap out, as VS Code does.
+
+```go
+ui.Row().Children(func() {
+	editor.View(st).Style(s.Grow(1), s.Height(s.Fill))
+	editor.Minimap(st).Style(s.Width(86), s.Height(s.Fill))
+})
+```
 
 ## Languages and highlighting
 
@@ -297,6 +320,22 @@ A `Highlighter` implements `Edit(old, new Snapshot, changes []Change)`,
 the background on immutable snapshots and call `invalidate()` when ready. A
 highlighter may also implement `SyntaxSelector`, `Folder`, `BracketMatcher`,
 and `Indenter`.
+
+### Semantic highlighting
+
+What a language server or a parser knows beyond the tokenizer goes in
+`State.SemanticTokens`: byte ranges of the text, each with a `TokenKind`
+whose color in the theme shows over the tokenizer's. Where they overlap,
+the one starting later shows.
+
+```go
+st.SemanticTokens = []editor.SemanticToken{
+	{Start: 4, End: 9, Kind: editor.TokenFunction},
+}
+```
+
+Set another slice to change them, as when the server answers for a new
+`st.Version()`; a slice changed in place is not read again.
 
 ## Completions, hovers, and diagnostics
 
@@ -400,7 +439,20 @@ st.SetBlocks(blocks)
 ```
 
 Only blocks in view are built; `Height` estimates off-screen height until
-measured. Pairing a `Block` with an empty `Replacement` spanning full lines
+measured. Setting blocks again rebuilds their elements with `Content`,
+unless a block has a `Key`: a block set again with the same `Key`, even on
+another line, keeps its element and what it holds, such as an input's
+focus and caret, and `Content` doesn't run again:
+
+```go
+st.SetBlocks([]editor.Block{{
+	Line: cell.Line, Key: cell.ID, Interactive: true,
+	Content: func(e ui.Element, b editor.Block) {
+		e.Children(func() { ui.TextInput(cell.Draft) })
+	},
+}})
+```
+ Pairing a `Block` with an empty `Replacement` spanning full lines
 shows the block in place of those lines (as in
 [`examples/code-editor/preview.go`](../../examples/code-editor/preview.go)).
 

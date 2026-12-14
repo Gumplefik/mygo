@@ -21,12 +21,18 @@ import (
 // with the colors of their tokens, in the bold and italic faces their
 // styles ask for. An editor has one; a diff one per side.
 type view struct {
+	// semantic are the colors given over the highlighter's.
+	semantic semanticTokens
 	buf      *Buffer
 	text     rope.Text
 	version  uint64
 	hl       Highlighter // the buffer's, as of the last frame
 	hlGen    int         // counts the highlighters the view had
 	readOnly bool
+	// depths are how deep the brackets nest at the lines, and indents
+	// those of the lines, for the headers of scopes.
+	depths  bracketDepths
+	indents lineIndents
 
 	font       Font
 	style      text.Style
@@ -77,11 +83,14 @@ type view struct {
 	replVersion uint64
 	// blocks are the app's elements between lines, sorted by where they
 	// go (State.SetBlocks), and blockScratch the slice the next are kept
-	// in; nextBlock is the last id given. rows are what they take in the
-	// heights, as of rowsHeight, rowsFolded and rowsRepls, unless block
-	// identity, order, line, placement or effective height changed.
+	// in; nextBlock is the last id given. blockKeys is a scratch map of
+	// the blocks' keys, kept so that setting keyed blocks again allocates
+	// nothing. rows are what they take in the heights, as of rowsHeight,
+	// rowsFolded and rowsRepls, unless block identity, order, line,
+	// placement or effective height changed.
 	blocks, blockScratch appBlocks
 	nextBlock            int
+	blockKeys            map[any]int
 	rows                 []block
 	rowsHeight           float32
 	rowsFolded           []lineSpan // independent snapshot of the fold cache
@@ -603,6 +612,7 @@ func (v *view) setBuffer(b *Buffer) {
 	v.buf = b
 	v.text, v.version = b.snapshot()
 	v.hl = nil
+	v.depths, v.indents = bracketDepths{}, lineIndents{}
 	v.lines.m = nil
 	v.measured.reset()
 	v.heights.setLines(v.text.LineCount())
@@ -636,6 +646,7 @@ func (v *view) sync(moved func(cs []change)) bool {
 		// Too far behind the buffer's log to follow its edits: the
 		// changes of the lines between the text it had and the text.
 		cs := changesBetween(old, text)
+		v.depths, v.indents = bracketDepths{}, lineIndents{}
 		v.heights.setLines(text.LineCount())
 		v.heights.wraps.reset(text.LineCount(), v.wrap)
 		v.wrapAt = 0
@@ -662,6 +673,8 @@ func (v *view) sync(moved func(cs []change)) bool {
 			v.heights.wraps.splice(c.newLine, c.oldEndLine-c.oldLine+1, c.newEndLine-c.newLine+1)
 			v.measured.splice(c.newLine, c.oldEndLine-c.oldLine+1, c.newEndLine-c.newLine+1)
 			v.wrapAt = min(v.wrapAt, c.newLine)
+			v.depths.invalidate(c.newLine)
+			v.indents.invalidate(c.newLine)
 		}
 		for i := range v.inlays {
 			v.inlays[i].at = mapOffset(v.inlays[i].at, cs, biasRight)
@@ -766,6 +779,7 @@ func (v *view) followHighlighter() Highlighter {
 		v.hl = hl
 		v.lines.m = nil
 		v.hlGen++
+		v.depths, v.indents = bracketDepths{}, lineIndents{}
 		if v.styled {
 			// Its tokens may show in other faces, of other widths.
 			v.measured.reset()
@@ -1797,6 +1811,13 @@ func (v *view) colorsOf(l *lineLayout, out *runColors) {
 	for _, t := range l.toks {
 		out.ends = append(out.ends, l.toDisp(t.End, false))
 		out.colors = append(out.colors, v.theme.TokenColor(t.Kind))
+	}
+	lineEnd := l.start + len(l.text)
+	for _, token := range v.semantic.between(l.start, lineEnd) {
+		start, end := max(token.Start, l.start), min(token.End, lineEnd)
+		if start < end {
+			out.overlay(l.toDisp(start-l.start, false), l.toDisp(end-l.start, false), v.theme.TokenColor(token.Kind))
+		}
 	}
 	for i, sg := range l.segs {
 		switch sg.kind {

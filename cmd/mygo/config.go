@@ -327,16 +327,17 @@ type IOS struct {
 	// BackgroundModes are the app's UIBackgroundModes, as "audio", "fetch"
 	// or "remote-notification", with those its plugins ask for.
 	BackgroundModes []string `json:"backgroundModes"`
-	// Extensions are app extensions built apart, as a Network Extension's
-	// packet tunnel built with Xcode, which the app carries in PlugIns/,
-	// each signed with its own provisioning profile before the app.
+	// Extensions are app extensions built apart, as a WidgetKit widget,
+	// a Live Activity's widget or a Network Extension's packet tunnel
+	// built with Xcode, which the app carries in PlugIns/, each signed
+	// with its own provisioning profile before the app.
 	Extensions []IOSExtension `json:"extensions"`
 }
 
 // IOSExtension is a prebuilt app extension of the iOS app.
 type IOSExtension struct {
 	// Path is the .appex, whose identifier starts with the app's and a
-	// dot, as com.example.app.tunnel.
+	// dot, as com.example.app.tunnel or com.example.app.widget.
 	Path string `json:"path"`
 	// ProvisioningProfile is the profile to sign it with for
 	// ios.distribution: its name, UUID or the path of a .mobileprovision
@@ -371,7 +372,9 @@ type Android struct {
 	// (default: from the version, major×10000 + minor×100 + patch).
 	VersionCode int `json:"versionCode"`
 	// Permissions are those the manifest declares, in addition to INTERNET,
-	// as "android.permission.CAMERA" or just "CAMERA".
+	// as "android.permission.CAMERA" or just "CAMERA". With
+	// MANAGE_EXTERNAL_STORAGE the app also asks for the legacy storage of
+	// Android 10 (requestLegacyExternalStorage).
 	Permissions []string `json:"permissions"`
 	// Keystore is the keystore of the upload key that signs release
 	// builds, KeyAlias the key's alias in it; their passwords come from
@@ -386,6 +389,9 @@ type Android struct {
 	// takes its subdomains; "example.com/s" only that path, leaving the
 	// host's other pages to the browser.
 	AppLinks []string `json:"appLinks"`
+	// ReceiveSharedText lists the app in Android's Share sheet for plain
+	// text and links (ACTION_SEND, text/plain). See mygo.App.OnOpenShare.
+	ReceiveSharedText bool `json:"receiveSharedText"`
 	// CleartextLocalhost lets the app's web views and requests reach
 	// localhost, 127.0.0.1 and ::1 over plain http, which Android refuses
 	// otherwise before Android 16: for a server of the app's own on the
@@ -434,6 +440,9 @@ type Android struct {
 	// activity-alias of MyGoActivity under this name, and MyGoActivity
 	// itself has none, so the launcher shows one icon.
 	LauncherAlias string `json:"launcherAlias"`
+	// DisableNavigationBarContrast lets app content supply the background
+	// for the three-button navigation bar on Android 10 and later.
+	DisableNavigationBarContrast bool `json:"disableNavigationBarContrast"`
 	// TVBanner puts the app on Android TV's launcher: the banner it shows
 	// there, a 320x180dp PNG or vector drawable (.xml). The manifest then
 	// declares LEANBACK_LAUNCHER, and leanback and a touchscreen as not
@@ -634,6 +643,24 @@ func (c *Config) validate() error {
 		}
 		if slices.Contains(c.Linux.Command[:i], cmd) {
 			return fmt.Errorf("linux.command names %q twice", cmd)
+		}
+	}
+	// Name, comment, maintainer and categories land raw on lines of
+	// the .desktop entry and the deb control file, as the catalog
+	// strings in languages.go are already held to: a break in any of
+	// them would forge whole extra fields there.
+	for _, f := range []struct{ what, v string }{
+		{"name", c.Name},
+		{"linux.comment", c.Linux.Comment},
+		{"linux.maintainer", c.Linux.Maintainer},
+	} {
+		if strings.ContainsFunc(f.v, unicode.IsControl) {
+			return fmt.Errorf("%s %q cannot hold control characters, such as line breaks", f.what, f.v)
+		}
+	}
+	for _, cat := range c.Linux.Categories {
+		if strings.ContainsFunc(cat, unicode.IsControl) {
+			return fmt.Errorf("linux.categories %q cannot hold control characters, such as line breaks", cat)
 		}
 	}
 	for _, f := range c.MacOS.Formats {

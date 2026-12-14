@@ -523,6 +523,11 @@ adds a second copy of them to the Share menu. Once the built app has run,
 `pluginkit -m -i com.example.app.share` shows whether macOS found the
 extension.
 
+On iOS, app extensions — a WidgetKit widget, an ActivityKit Live Activity's
+widget or a Network Extension's packet tunnel — are flat bundles in the
+app's `PlugIns/`, each with a provisioning profile of its own. They go in
+[`ios.extensions`](mobile/building.md#app-extensions).
+
 ### The Mac App Store
 
 App Review may reject an app that uses private API. MyGo reaches a few of
@@ -878,7 +883,7 @@ the archive holds the original. Its fields come from the configuration:
 | `url` | `homepage` in package.json, else the repository of `updates.github` |
 | `license` | `license` in mygo.json, else in package.json, else `LicenseRef-custom` |
 | `depends` | `gtk4>=1:4.14` and, unless `linux.webview` is `false`, `webkitgtk-6.0`, then `linux.depends.arch`, or when `linux.depends` is a list of Debian packages, the Arch Linux packages of those MyGo knows, as `libnotify` of `libnotify4`; the build warns about a Debian package it knows no Arch Linux package for, and leaves it out |
-| `optdepends` | the packages the app recommends: those its own packages recommend, with the reason after a colon, and the system keyring and the tray icon |
+| `optdepends` | the packages the app recommends: those its own packages recommend, with the reason after a colon, and the system keyring |
 
 `-upload` leaves the PKGBUILD out: it packages the archive next to it, and
 every architecture has its own. Copy it, with the icons, next to the

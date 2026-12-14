@@ -326,6 +326,8 @@ export default defineConfig({
 
 `mygo dev` 不带上扩展，所以开发应用不会在“共享”菜单中再添一份。构建出的应用运行过一次后，`pluginkit -m -i com.example.app.share` 可以查看 macOS 是否找到了扩展。
 
+iOS 上的应用扩展——WidgetKit 小组件、ActivityKit 实时活动的 widget 或 Network Extension 的 packet tunnel——是应用 `PlugIns/` 中扁平的包，每个都有自己的描述文件。它们在 [`ios.extensions`](mobile/building.md#应用扩展) 中配置。
+
 ### Mac App Store
 
 App Review 可能会拒绝使用私有 API 的应用。MyGo 只在应用设置了某些选项时才会调用 AppKit 的少数私有方法，所以面向 Mac App Store 的应用不要使用这些选项：
@@ -529,7 +531,7 @@ makepkg -si
 | `url` | package.json 的 `homepage`，否则为 `updates.github` 的仓库 |
 | `license` | mygo.json 中的 `license`，否则 package.json 中的，否则 `LicenseRef-custom` |
 | `depends` | `gtk4>=1:4.14`；除非 `linux.webview` 为 `false`，否则还有 `webkitgtk-6.0`；然后是 `linux.depends.arch`。当 `linux.depends` 是 Debian 包列表时，则是其中每个 Debian 包对应的、MyGo 知道的 Arch Linux 包，如 `libnotify4` 对应 `libnotify`；对于找不到对应 Arch Linux 包的 Debian 包，构建会发出警告并将其省略 |
-| `optdepends` | 应用推荐的包：它的包所推荐的包（冒号后带原因），以及系统密钥环和托盘图标 |
+| `optdepends` | 应用推荐的包：它的包所推荐的包（冒号后带原因），以及系统密钥环 |
 
 `-upload` 不会带上 PKGBUILD：PKGBUILD 打包的是它旁边的归档，而每个架构都有自己的 PKGBUILD。把它连同图标复制到从发布版本中下载的归档旁边，就能为该发布版本打包。
 

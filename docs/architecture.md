@@ -615,6 +615,15 @@ by `mygo build` with `mygo_noinspector`) leave out its downloader and
   `platform.StyleBackend`, which only Linux and the fake backend
   implement, so apps that never set a sheet do not link it; one set on the
   main goroutine before `Run` waits in `pendingGTKCSS` until `Init`.
+- While the app chooses light or dark and the window background GTK
+  resolves has the other appearance, as where the user's `gtk.css` names
+  the theme's colors for the desktop's scheme (KDE's `colors.css` for
+  Breeze), the theme's colors of the app's appearance are a provider of
+  their own (`keepThemeColors`, `themecolors.go`) at
+  `GTK_STYLE_PROVIDER_PRIORITY_USER`: the `@define-color` rules of the
+  variant as `gtk_css_provider_load_named` loads it, added after the
+  user's `gtk.css` and under the app's sheet, which is added again after
+  them. `SetSource` and a change of `gtk-theme-name` check again.
 - `WEBKIT_DISABLE_DMABUF_RENDERER=1` is set before GTK starts unless the
   user set it, which avoids blank webviews on NVIDIA drivers, VMs and
   containers, at the cost of drawing pages on the CPU. `App.SetDMABUFRenderer`
@@ -874,13 +883,14 @@ serves StatusNotifierItem and dbusmenu over D-Bus itself.
   the maximize button opens no snap layouts while the window is not
   maximized. Windows 10, which has no snap layouts, keeps none: over a
   window that keeps any of its top it draws its whole title bar. A
-  resizable window without a caption on Windows 10 takes the visible pixel
-  of its borders into its client area too, where the content covers the
-  line DWM draws there, white while it is active whatever the content
-  (#916, #3197), and its frame is not
-  extended for the shadow, which its invisible borders cast: extended, it
-  shows as a white line along the top. Other windows without a caption
-  extend it by a pixel, without which a window with no borders has no
+  resizable window without a caption on Windows 10 gives its left, right
+  and bottom borders to the client area too (`sideBorders`): DWM draws a
+  line along their inner edge there, in the theme's border color, white
+  while it is active, that nothing covers otherwise (#916, #3197, #3528).
+  Side edges, like the top edge below, resize it from over the content.
+  Windows without borders, that is those that do not resize and every one
+  without a caption on Windows 10, extend their frame a pixel into the
+  client area (`SetHasShadow`), without which they have no
   shadow. A frameless window without a shadow, borders or a
   `CornerRadius` is a popup (`WS_POPUP`, `drawsAll`): Windows gives every
   overlapped window a caption, whatever its style, and keeps a window
@@ -899,7 +909,12 @@ serves StatusNotifierItem and dbusmenu over D-Bus itself.
   on, so it resizes; Windows Terminal's caption works the same way. Below
   it, `--app-region: drag` still moves the window. It spans a frameless
   window and stops at a hidden title bar's buttons, and hides while the
-  window is maximized, in full screen or not resizable.
+  window is maximized, in full screen or not resizable. On Windows 10 side
+  edges, windows of the same kind as wide as the borders were
+  (`frameInset`), go along the left, the right (below the buttons) and
+  the bottom, and answer `HTLEFT`, `HTRIGHT`, `HTBOTTOM` and the corners
+  near their ends: a message of the window could not answer for the
+  webview's window, which belongs to WebView2's process.
 - A hidden title bar (`titlebar.go`) gets its controls from a child window
   above the webview's, beside the top edge. The buttons are a layered
   window (`UpdateLayeredWindow`, premultiplied BGRA): Segoe Fluent Icons
@@ -4150,8 +4165,10 @@ closed window is retained.
   in its bitmap as a `scene.Surface` (`Bitmap.showPicture`), which
   renderers sample where the decoder left it: Metal wraps a
   `CVPixelBuffer`'s IOSurface planes with a `CVMetalTextureCache` and
-  keeps the `CVMetalTexture`s until the frames in flight that read them
-  completed; Direct3D opens the engine's shared texture (an NT handle,
+  retires unused native video textures after each frame. It keeps the
+  `CVMetalTexture`s until the frames in flight that read them complete.
+  Idle trimming drains the remaining references and the texture cache
+  once the GPU finishes. Direct3D opens the engine's shared texture (an NT handle,
   BGRA, which the engine converts into on its own device) once by its
   `NativeID` and reads it under its keyed mutex (key 0) within the frame;
   GL uploads NV12 planes, 1.5 bytes a pixel, or in browsers the element,
@@ -5630,8 +5647,13 @@ closed window is retained.
 
   Two seconds after the last frame (`frameIdle`), the host frees the frame
   drawn in memory, as large as the window, which the next frame draws whole,
-  and tells the surface it is idle (`platform.IdleSurface`): Linux's calls
-  glibc's `malloc_trim`. GTK paints a window it composites with OpenGL into
+  and tells the surface it is idle (`platform.IdleSurface`): Linux's frees
+  the spare buffers of its frames and calls glibc's `malloc_trim`. Linux
+  shows a frame drawn in memory as a `GdkMemoryTexture` of a buffer the
+  surface keeps (`framePool`), whose `GBytes` tells, as GTK lets go of it,
+  that it can take another frame: only what changed since the frame it
+  holds is copied into it, the damage of the frames between, as EGL's
+  buffer age has renderers do, two buffers while a window draws. GTK paints a window it composites with OpenGL into
   an image as large as what it repaints, the whole window for a whole
   frame, and glibc, raising its
   threshold for giving large blocks back as they are freed, kept one or two
@@ -6293,7 +6315,7 @@ make it work, and phones a fourth:
   `linux` key of their `mygo-plugin.json` (`linux_manifest.go`), which
   the CLI reads from the packages of the app (`packageDirs`): the app
   depends on what they depend on and recommends what they recommend,
-  and every app recommends the system keyring and the tray icon. Every
+  and every app recommends the system keyring. Every
   value is quoted for the shell, and `-upload` leaves it out (`uploads`
   takes only known kinds). `linux.formats` chooses which of the three
   packages a build writes (`writeLinuxPackages`), all by default; the

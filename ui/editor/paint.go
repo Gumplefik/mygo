@@ -231,6 +231,7 @@ func (ed *editor) paintOverlay(p *ui.Painter, r ui.Rect) {
 		text := ui.Rect{X: r.X + ed.gutterW, Y: r.Y, W: r.W - ed.gutterW, H: r.H}
 		p.Clip(text, 0, func() { ed.paintCarets(p, r) })
 	}
+	ed.paintSticky(p, r)
 	ed.paintScrollbars(p, r, &ed.frame)
 }
 
@@ -1112,7 +1113,7 @@ func (ed *editor) paintGutterLine(p *ui.Painter, r ui.Rect, f *frame, line int, 
 		if ed.o.folding && ed.o.decor == nil {
 			numRight -= lh * 0.8
 		}
-		if ed.gitDiff != nil {
+		if ed.gitDiff != nil || ed.o.changeColumn {
 			numRight -= 6
 		}
 		var cc runColors

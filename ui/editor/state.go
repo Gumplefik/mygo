@@ -64,6 +64,9 @@ type State struct {
 	WrapGuides []int
 	// NoIndentGuides hides the lines that show indentation levels.
 	NoIndentGuides bool
+	// NoStickyScroll stops the header lines of the scopes around the
+	// view's top from staying there as it scrolls.
+	NoStickyScroll bool
 	// NoScrollPastEnd stops scrolling at the last line rather than
 	// letting it scroll up to the top.
 	NoScrollPastEnd bool
@@ -133,6 +136,10 @@ type State struct {
 	// against in the gutter, as the version of a file in Git: bars mark
 	// lines added and changed, and a mark where lines were deleted.
 	DiffBase *Buffer
+	// ChangeColumn keeps the gutter's room for the DiffBase's marks while
+	// there is none, so the text does not move when one that is read after
+	// the file, from Git say, arrives.
+	ChangeColumn bool
 
 	// OnCompletion asks the app for completions where the caret is, as
 	// a word is typed or Ctrl+Space pressed: answer with ShowCompletions,
@@ -181,6 +188,14 @@ type State struct {
 	// where they are as the text is edited: compute them again when the
 	// buffer's Version changes.
 	TextBackgrounds []TextBackground
+	// SemanticTokens optionally override syntax colors for byte ranges,
+	// using the editor's existing token palette, as what a language
+	// server knows. Where they overlap, the one starting later shows. Set
+	// another slice to change them: one changed in place is not read
+	// again. They stay where they are as the text is edited: set them
+	// again when the buffer's Version changes.
+	SemanticTokens []SemanticToken
+	minimapDrag    minimapDragState
 	// OnInput sees each input event before the editor, as keys for a
 	// mode of the app's such as Vim's: returning true takes it, and the
 	// editor leaves it. Text typed at the carets comes as InputText;
@@ -315,13 +330,13 @@ func (st *State) options() options {
 	return options{
 		readOnly: st.ReadOnly, font: st.Font, lineHeight: st.LineHeight, tabSize: st.TabSize, indent: st.Indent,
 		wrap: st.SoftWrap, wrapColumn: st.WrapColumn, wrapIndent: st.WrapIndent, lineNumbers: st.LineNumbers, whitespace: st.Whitespace,
-		wrapGuides: st.WrapGuides, indentGuides: !st.NoIndentGuides,
+		wrapGuides: st.WrapGuides, indentGuides: !st.NoIndentGuides, stickyScroll: !st.NoStickyScroll,
 		scrollPastEnd: !st.NoScrollPastEnd && !st.FitContent, scrollMargin: scrollMargin,
 		keepScrollbars: st.KeepScrollbars, hideScrollbars: st.NoScrollbars, noScrollbarCarets: st.NoScrollbarCarets, scrollbar: st.Scrollbar,
 		autoClose: !st.NoAutoClose, noCommentAtEnd: st.NoExtendCommentsAtEnd,
 		folding: !st.NoFolding, activeLine: !st.NoActiveLine, cursorShape: st.CursorShape, fitContent: st.FitContent,
 		placeholder: st.Placeholder, label: st.Label, theme: st.Theme, bindings: st.Bindings, multiCursorModifier: st.MultiCursorModifier, gutterMarks: st.GutterMarks,
-		backgrounds: st.LineBackgrounds, textBgs: st.TextBackgrounds, diffBase: st.DiffBase, onCompletion: st.OnCompletion, onHover: st.OnHover, onDefinition: st.OnDefinition,
+		backgrounds: st.LineBackgrounds, textBgs: st.TextBackgrounds, semantic: st.SemanticTokens, diffBase: st.DiffBase, changeColumn: st.ChangeColumn, onCompletion: st.OnCompletion, onHover: st.OnHover, onDefinition: st.OnDefinition,
 		hoverDelay: st.HoverDelay, noPointerHover: st.NoPointerHover,
 		noDefinitionClick: st.NoDefinitionClick, noDefinitionLink: st.NoDefinitionLink,
 		onGutterClick: st.OnGutterClick, contextMenu: st.ContextMenu, onInput: st.OnInput, noInputMethod: st.NoInputMethod, minDigits: gutterDigits(st.GutterDigits), gutterPad: st.GutterPadding,
@@ -364,6 +379,7 @@ func (st *State) SetSelections(sels ...Selection) {
 		out[i] = st.ed.newSel(max(0, min(s.Anchor, n)), max(0, min(s.Head, n)))
 	}
 	st.ed.setSels(out, revealFit)
+	st.ed.update()
 }
 
 // Select selects the text from start to end, a caret alone at end when
@@ -412,13 +428,18 @@ func (st *State) MarkedRange() (start, end int, ok bool) {
 func (st *State) Insert(text string) {
 	st.ensure()
 	st.ed.retry(func() bool { st.ed.paste(text, false); return true })
+	st.ed.update()
 }
 
 // Run runs a command as its key would, and reports whether it did
 // something.
 func (st *State) Run(cmd Command) bool {
 	st.ensure()
-	return st.ed.retry(func() bool { return st.ed.run(cmd) })
+	ok := st.ed.retry(func() bool { return st.ed.run(cmd) })
+	if ok {
+		st.ed.update()
+	}
+	return ok
 }
 
 // GoTo puts the caret at a line and column, from 0, and scrolls it to
@@ -429,6 +450,7 @@ func (st *State) GoTo(p Pos) {
 	off := offsetOf(st.ed.view.text, p)
 	st.ed.setSels([]sel{st.ed.newSel(off, off)}, revealCenter)
 	st.ed.askRevealNow(off)
+	st.ed.update()
 }
 
 // ScrollTo scrolls a line to the top of the editor. The position asked
@@ -438,17 +460,23 @@ func (st *State) ScrollTo(line int) {
 	st.ensure()
 	st.ed.reveal, st.ed.keepScrollX = revealNone, false
 	st.ed.setScroll(st.ed.view.heights.top(line))
+	st.ed.notifyScroll()
 }
 
 // ScrollY returns how far the editor's lines are scrolled up, in DIPs, 0
 // for an editor as high as its lines (FitContent); SetScrollY scrolls
 // them, as far as they scroll, as editors side by side scroll together.
-func (st *State) ScrollY() float64 { return st.ed.scrollY }
+// A binding reading ScrollY follows vertical scrolling.
+func (st *State) ScrollY() float64 {
+	st.ed.trackScroll()
+	return st.ed.scrollY
+}
 
 func (st *State) SetScrollY(y float64) {
 	st.ensure()
 	st.ed.reveal, st.ed.keepScrollX = revealNone, false
 	st.ed.setScroll(y)
+	st.ed.notifyScroll()
 }
 
 // ScrollX returns how far the editor's lines are scrolled sideways, in
@@ -457,16 +485,24 @@ func (st *State) SetScrollY(y float64) {
 // around the editor reads whether a sideways swipe is the editor's.
 // SetScrollX scrolls them, clamped to how far they scroll once the
 // visible lines are laid out. It overrides a pending horizontal reveal of
-// the selections without cancelling vertical scrolling.
-func (st *State) ScrollX() float32 { return st.ed.scrollX }
+// the selections without cancelling vertical scrolling. Bindings reading
+// ScrollX or MaxScrollX follow horizontal scrolling and viewport changes.
+func (st *State) ScrollX() float32 {
+	st.ed.trackScroll()
+	return st.ed.scrollX
+}
 
-func (st *State) MaxScrollX() float32 { return st.ed.laidScrollX() }
+func (st *State) MaxScrollX() float32 {
+	st.ed.trackScroll()
+	return st.ed.laidScrollX()
+}
 
 func (st *State) SetScrollX(x float32) {
 	if math.IsNaN(float64(x)) {
 		return
 	}
 	st.ensure()
+	defer st.ed.notifyScroll()
 	st.ed.unclampedX = 0
 	if st.SoftWrap != st.ed.toggledWrap {
 		st.ed.scrollX = 0
@@ -638,6 +674,7 @@ func (st *State) Find(query string) {
 	f := &st.ed.find
 	f.open, f.query, f.stale = true, query, true
 	f.step(&st.ed, 1)
+	st.ed.update()
 }
 
 // FindQuery returns the editor's current find query and options.
@@ -666,6 +703,7 @@ func (st *State) Fold(line int) {
 	st.ensure()
 	if !st.ed.isFolded(line) {
 		st.ed.toggleFoldLine(line)
+		st.ed.update()
 	}
 }
 
@@ -693,6 +731,7 @@ func (st *State) FoldImports() {
 		}
 		if !ed.isFolded(line) {
 			ed.toggleFoldLine(line)
+			ed.update()
 		}
 		return
 	}
@@ -797,7 +836,9 @@ func (st *State) Replacements() []Replacement { return slices.Clone(st.ed.view.r
 // block going with its line's text. Deleting that line attaches the block
 // to the surviving line at that position, with Above unchanged.
 // Set them again as the text changes: those at the place of one shown
-// keep their elements and heights, so this is cheap in every frame.
+// keep its height, so this is cheap in every frame, and their elements
+// are made anew with their Content. Those with the Key of one shown keep
+// its element and height wherever they go (Block.Key).
 // Blocks of lines that don't exist are left out.
 //
 // A block on a line a replacement hides shows in place of the lines the
@@ -806,7 +847,7 @@ func (st *State) Replacements() []Replacement { return slices.Clone(st.ed.view.r
 func (st *State) SetBlocks(blocks []Block) {
 	st.ensure()
 	st.ed.setBlocks(blocks)
-	st.ed.dropElems(true)
+	st.ed.dropBlockElems()
 }
 
 // Blocks returns the blocks shown, where the edits since moved them.
@@ -859,8 +900,12 @@ func (st *State) SetSuggestion(offset int, text string) {
 func (st *State) Focused() bool { return st.ed.focused }
 
 // VisibleLines returns the first and the last line, from 0, that the
-// last frame showed, those hidden by folds among them.
-func (st *State) VisibleLines() (first, last int) { return st.ed.shown[0], st.ed.shown[1] }
+// last frame showed, those hidden by folds among them. A binding reading
+// VisibleLines follows scrolling and viewport changes.
+func (st *State) VisibleLines() (first, last int) {
+	st.ed.trackScroll()
+	return st.ed.shown[0], st.ed.shown[1]
+}
 
 // ensure readies the state for methods called before the editor is
 // built.

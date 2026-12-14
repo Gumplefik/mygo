@@ -1671,9 +1671,7 @@ func TestProtocolCORS(t *testing.T) {
 		if origin != "" {
 			h.Set("Origin", origin)
 		}
-		for k, v := range extra {
-			h[k] = v
-		}
+		maps.Copy(h, extra)
 		req := &platform.SchemeRequest{Context: context.Background(), Method: method, URL: "assets://localhost" + path, Header: h, Responder: rec}
 		onMain(func() { fw.H.SchemeRequest(req) })
 		select {
@@ -2368,7 +2366,7 @@ func TestThemePreferencesAreReadOnce(t *testing.T) {
 		t.Fatalf("Preferences = %+v", p)
 	}
 	before := fb.PreferenceReads()
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		if p := Theme.Preferences(); p.Accent.R != 1 {
 			t.Fatalf("Preferences = %+v", p)
 		}
@@ -2637,6 +2635,17 @@ func beforeRun() {
 			App.Locale(), App.PreferredLanguages(), App.Region())
 	}()
 	fmt.Print(<-asked)
+	// A call that needs the app, from a goroutine main starts before Run:
+	// it waits for the app instead of panicking as main would.
+	offMain := make(chan string, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				offMain <- fmt.Sprint("panicked: ", r)
+			}
+		}()
+		offMain <- fmt.Sprint(Native("test").Call(context.Background(), "ping", nil, nil))
+	}()
 	// An event for a frontend, as an app of one declares, so that generate
 	// mode has a client to write.
 	NewEvent[int]("test:before-run")
@@ -2662,7 +2671,10 @@ func beforeRun() {
 		fmt.Println("dark:", Theme.IsDark())
 		fmt.Println("gtk css:", fb.StyleSheet == "headerbar {}")
 		fmt.Println("dock menu:", fb.DockMenu != nil && fb.DockMenu.Items[0].Label == "New Window")
-		App.Quit()
+		go func() {
+			fmt.Println("native call off the main thread:", <-offMain)
+			App.Quit()
+		}()
 	})
 	if err := App.Run(); err != nil {
 		fmt.Println(err)
@@ -2689,7 +2701,8 @@ func TestBeforeRun(t *testing.T) {
 		"locale off the main thread: en\n",
 		"preferred off the main thread: [en-US]\n",
 		"region off the main thread: {Locale:en-US FirstWeekday:Sunday HourCycle:12}\n",
-		"dark: true\n", "gtk css: true\n", "dock menu: true\n"}
+		"dark: true\n", "gtk css: true\n", "dock menu: true\n",
+		"native call off the main thread: " + errors.ErrUnsupported.Error() + "\n"}
 	for _, c := range needsAppCalls {
 		wants = append(wants, c.name+": mygo: "+c.name+" called before ")
 	}
@@ -2803,15 +2816,13 @@ func TestGlobalShortcutRegisterRace(t *testing.T) {
 	var bound, calls atomic.Int32
 	start := make(chan struct{})
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 8 {
+		wg.Go(func() {
 			<-start
 			if err := GlobalShortcut.Register(acc, func() { calls.Add(1) }); err == nil {
 				bound.Add(1)
 			}
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()

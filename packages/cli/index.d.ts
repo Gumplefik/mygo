@@ -385,16 +385,17 @@ export interface IOSConfig {
   /** The app's `UIBackgroundModes`, as `audio`, `fetch` or `remote-notification`, with those its plugins ask for. */
   backgroundModes?: string[];
   /**
-   * App extensions built apart, as a Network Extension's packet tunnel built
-   * with Xcode, which the app carries in `PlugIns/`, each signed with its own
-   * provisioning profile before the app.
+   * App extensions built apart, as a WidgetKit widget, a Live Activity's
+   * widget or a Network Extension's packet tunnel built with Xcode, which
+   * the app carries in `PlugIns/`, each signed with its own provisioning
+   * profile before the app.
    */
   extensions?: IOSExtension[];
 }
 
 /** A prebuilt app extension of the iOS app. */
 export interface IOSExtension {
-  /** The `.appex`, whose identifier starts with the app's and a dot, as `com.example.app.tunnel`. */
+  /** The `.appex`, whose identifier starts with the app's and a dot, as `com.example.app.tunnel` or `com.example.app.widget`. */
   path: string;
   /** The profile to sign it with for `distribution`: its name, UUID or the path of a `.mobileprovision` (default: the installed profile that best fits its identifier and the distribution, with the app's certificate). */
   provisioningProfile?: string;
@@ -429,6 +430,8 @@ export interface AndroidConfig {
    * path, leaving the host's other pages to the browser.
    */
   appLinks?: string[];
+  /** Lists the app in Android's Share sheet for plain text and links. See `App.OnOpenShare`. */
+  receiveSharedText?: boolean;
   /**
    * Lets the app reach `localhost`, `127.0.0.1` and `::1` over plain http,
    * which Android refuses before Android 16, for a server of its own on the
@@ -476,6 +479,8 @@ export interface AndroidConfig {
    * activity under this name, the only one the launcher shows.
    */
   launcherAlias?: string;
+  /** Let the app supply the three-button navigation bar background on Android 10 and later (default: `false`). */
+  disableNavigationBarContrast?: boolean;
   /**
    * The banner of Android TV's launcher, a 320x180dp PNG or vector drawable
    * (`.xml`): with it the app has an entry on a TV's launcher

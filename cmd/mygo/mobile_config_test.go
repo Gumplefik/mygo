@@ -315,6 +315,33 @@ func TestIOSInfoPlistFileAssociations(t *testing.T) {
 	}
 }
 
+// Text sharing alone registers only SEND. An existing text/plain file
+// association keeps its three actions without a second SEND filter.
+func TestAndroidManifestReceiveSharedText(t *testing.T) {
+	dir := t.TempDir()
+	writeBytes(t, filepath.Join(dir, jsonConfig), []byte(`{"android":{"receiveSharedText":true}}`))
+	c, err := loadConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := string(androidManifest(c, nil))
+	if strings.Count(m, `android.intent.action.SEND"`) != 1 || strings.Count(m, `android:mimeType="text/plain"`) != 1 ||
+		strings.Contains(m, "android.intent.action.SEND_MULTIPLE") || strings.Contains(m, "android.intent.action.VIEW") {
+		t.Fatalf("unexpected text share filters:\n%s", m)
+	}
+	c.FileAssociations = []FileAssociation{
+		{Ext: []string{"txt"}, MimeType: "text/plain"},
+		{Ext: []string{"log"}, MimeType: "text/plain"},
+	}
+	m = string(androidManifest(c, nil))
+	for _, action := range []string{"VIEW", "SEND", "SEND_MULTIPLE"} {
+		want := `android:name="android.intent.action.` + action + `"`
+		if got := strings.Count(m, want); got != 1 {
+			t.Errorf("%s filters = %d, want 1\n%s", action, got, m)
+		}
+	}
+}
+
 func TestAndroidAdaptiveIcon(t *testing.T) {
 	dir := t.TempDir()
 	writeBytes(t, filepath.Join(dir, "fg.png"), solidPNG(t, 432, color.NRGBA{255, 0, 0, 255}))
@@ -387,7 +414,7 @@ func TestAndroidIconsWithoutOne(t *testing.T) {
 // another of the same name there would clash with.
 func TestAndroidSplash(t *testing.T) {
 	res := t.TempDir()
-	if err := writeAndroidSplash(res, Android{Splash: "#102030"}); err != nil {
+	if err := writeAndroidTheme(res, Android{Splash: "#102030"}); err != nil {
 		t.Fatal(err)
 	}
 	read := func(name string) string {
@@ -471,6 +498,37 @@ func TestAndroidSplashDark(t *testing.T) {
 		writeBytes(t, filepath.Join(dir, jsonConfig), []byte(cfg))
 		if _, err := loadConfig(dir); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v", cfg, err)
+		}
+	}
+}
+
+func TestAndroidNavigationContrastIsAnOptInThemeAttribute(t *testing.T) {
+	c := &Config{Android: Android{DisableNavigationBarContrast: true}}
+	if m := string(androidManifest(c, nil)); !strings.Contains(m, `android:theme="@style/`+androidTransparentNavigationTheme+`"`) {
+		t.Fatalf("manifest does not opt into the navigation theme:\n%s", m)
+	}
+	c.Android.Splash = "#102030"
+	res := t.TempDir()
+	if err := writeAndroidTheme(res, c.Android); err != nil {
+		t.Fatal(err)
+	}
+	read := func(name string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(res, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	if s := read("values/mygo_navigation.xml"); strings.Contains(s, "enforceNavigationBarContrast") {
+		t.Errorf("the contrast attribute is unavailable before Android 10:\n%s", s)
+	}
+	if s := read("values-v29/mygo_navigation.xml"); !strings.Contains(s, `name="android:enforceNavigationBarContrast">false<`) {
+		t.Errorf("the navigation theme still enforces contrast:\n%s", s)
+	}
+	for _, version := range []string{"values", "values-v31"} {
+		if s := read(filepath.Join(version, "mygo_splash.xml")); !strings.Contains(s, `parent="`+androidTransparentNavigationTheme+`"`) {
+			t.Errorf("splash theme did not inherit contrast opt-in:\n%s", s)
 		}
 	}
 }
@@ -929,5 +987,18 @@ func TestAndroidTVBannerWithAlias(t *testing.T) {
 	alias := strings.Index(m, "<activity-alias")
 	if alias < 0 || strings.Count(m, "LEANBACK_LAUNCHER") != 1 || strings.Index(m, "LEANBACK_LAUNCHER") < alias {
 		t.Errorf("LEANBACK_LAUNCHER not in the alias alone:\n%s", m)
+	}
+}
+
+func TestAndroidManifestAllFilesAccessKeepsLegacyStorage(t *testing.T) {
+	if m := string(androidManifest(&Config{Android: Android{Permissions: []string{"CAMERA"}}}, nil)); strings.Contains(m, "requestLegacyExternalStorage") {
+		t.Fatalf("manifest without MANAGE_EXTERNAL_STORAGE asks for legacy storage:\n%s", m)
+	}
+	for _, p := range []string{"MANAGE_EXTERNAL_STORAGE", "android.permission.MANAGE_EXTERNAL_STORAGE"} {
+		m := string(androidManifest(&Config{Android: Android{Permissions: []string{p}}}, nil))
+		if !strings.Contains(m, `<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />`) ||
+			!strings.Contains(m, `android:requestLegacyExternalStorage="true"`) {
+			t.Fatalf("manifest of %s:\n%s", p, m)
+		}
 	}
 }

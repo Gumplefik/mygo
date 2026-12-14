@@ -66,12 +66,7 @@ func (h *fakeHost) onUI(f func()) {
 func (h *fakeHost) called(op uint64) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, c := range h.calls {
-		if c == op {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(h.calls, op)
 }
 
 // app is an AppHandler that records what it heard.
@@ -313,5 +308,63 @@ func TestMessageBox(t *testing.T) {
 	})
 	if r := wait.For(t, "the answer", got); r != 1 {
 		t.Errorf("Response = %d, want 1", r)
+	}
+}
+
+// A plugin view the host refuses (no view of that type in this app,
+// the Swift host's error reply) must not stay registered as a child
+// of its parent: every retried creation would otherwise leave
+// another dead child behind for the parent's lifetime.
+func TestFailedPluginViewNotRetained(t *testing.T) {
+	b, h := startBackend(t)
+	wh := &winHandler{}
+	var parent *window
+	onMain(b, func() {
+		w, err := b.NewWindow(&platform.WindowOptions{Surface: true}, wh)
+		if err != nil {
+			t.Fatalf("parent window: %v", err)
+		}
+		parent = w.(*window)
+	})
+	h.answer = func(op uint64, r *wire.Reader) []byte {
+		if op != wire.CallCreateWindow {
+			return nil
+		}
+		// The host's refusal of a view type this app lacks.
+		var w wire.Writer
+		w.String("mygo: no view no.such.view in this app")
+		w.Int(0)
+		return w.Buf
+	}
+	for i := range 3 {
+		onMain(b, func() {
+			if _, err := b.makeWindow(&platform.WindowOptions{}, wh, parent, "no.such.view", "{}"); err == nil {
+				t.Fatalf("attempt %d: makeWindow succeeded, want host error", i)
+			}
+		})
+	}
+	if len(parent.children) != 0 {
+		t.Fatalf("after 3 refused plugin views, parent.children has %d dead entries, want 0", len(parent.children))
+	}
+}
+
+// TestMainBeforeInit checks that before Init only the goroutine main runs on
+// passes for the main thread, so that a goroutine main starts before
+// App.Run waits for the app instead of panicking as main would (#3678).
+func TestMainBeforeInit(t *testing.T) {
+	b := &Backend{}
+	if !b.IsMainThread() {
+		t.Error("with no main started, every goroutine should pass for the main thread")
+	}
+	defer mainGoroutine.Store(0)
+	type result struct{ main, off bool }
+	got := make(chan result)
+	go runMain(func() {
+		off := make(chan bool)
+		go func() { off <- b.IsMainThread() }()
+		got <- result{b.IsMainThread(), <-off}
+	})
+	if r := <-got; !r.main || r.off {
+		t.Errorf("main passes for the main thread: %v, a goroutine it starts: %v; want true, false", r.main, r.off)
 	}
 }

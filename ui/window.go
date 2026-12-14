@@ -272,7 +272,9 @@ func currentConn() *surface.Conn {
 type windowHost struct {
 	conn *surface.Conn
 	e    *engine
-	gpu  gpuRenderer
+	// clock is a test's time, time.Now when nil.
+	clock func() time.Time
+	gpu   gpuRenderer
 	// gpuTried tells that a frame tried to make the GPU renderer, and
 	// gpuSince when the renderer was made; after a failure, retryAt is when
 	// one tries again, and backoff how long the next failure waits.
@@ -344,15 +346,15 @@ type windowHost struct {
 }
 
 // frameIdle is how long after the last frame the host frees the frame
-// drawn in memory, as large as the window, the GPU renderer the textures
-// of images gone (TrimIdleImages), and the surface gives back what its
-// frames took (platform.IdleSurface). The next frame draws whole.
+// drawn in memory, as large as the window, the GPU renderer what its
+// frames took (TrimIdle), and the surface gives back what its frames took
+// (platform.IdleSurface). The next frame draws whole.
 const frameIdle = 2 * time.Second
 
-// idleImageTrimmer is a GPU renderer that frees the textures of images
-// collected since it drew them once the window is idle (Direct3D 11's),
-// which it would otherwise sweep only as frames go by.
-type idleImageTrimmer interface{ TrimIdleImages() }
+// idleTrimmer is a GPU renderer that gives back what its frames took, its
+// textures and buffers, once the window is idle (Direct3D 11's): Metal's
+// and Vulkan's trim themselves.
+type idleTrimmer interface{ TrimIdle() }
 
 // armIdle has idle run d from now, unless it runs sooner already.
 func (h *windowHost) armIdle(d time.Duration) {
@@ -372,8 +374,8 @@ func (h *windowHost) armIdle(d time.Duration) {
 }
 
 // idle runs on the main thread after frames stop: it frees the frame drawn
-// in memory, what text shaped lately keeps and the textures of images
-// gone, and has the surface give back memory, once the window is idle for
+// in memory, what text shaped lately keeps and what the GPU renderer's
+// frames took, and has the surface give back memory, once the window is idle for
 // frameIdle. A frame since rearms it.
 func (h *windowHost) idle() {
 	h.idleArmed = false
@@ -388,8 +390,8 @@ func (h *windowHost) idle() {
 	if h.e.text != nil {
 		h.e.text.ReleaseShaping()
 	}
-	if r, ok := h.gpu.(idleImageTrimmer); ok {
-		r.TrimIdleImages()
+	if r, ok := h.gpu.(idleTrimmer); ok {
+		r.TrimIdle()
 	}
 	if s, ok := h.conn.Surface.(platform.IdleSurface); ok {
 		s.Idle()
@@ -469,7 +471,12 @@ func (h *windowHost) clipboard() clipboard {
 	return h.conn.Clipboard
 }
 
-func (h *windowHost) now() time.Time { return time.Now() }
+func (h *windowHost) now() time.Time {
+	if h.clock != nil {
+		return h.clock()
+	}
+	return time.Now()
+}
 
 // wakeAt runs the engine's timers due at t, on the main thread.
 func (h *windowHost) wakeAt(t time.Time) (stop func()) {

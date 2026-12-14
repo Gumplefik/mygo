@@ -940,6 +940,8 @@ type Tray struct {
 	onClick      listeners[func()]
 	onRight      listeners[func()]
 	onAppearance listeners[func()]
+	onFileDrag   listeners[func(bool)]
+	onFileDrop   listeners[func([]string)]
 	onVisible    listeners[func(bool)]
 }
 
@@ -948,6 +950,8 @@ type trayHandler struct{ t *Tray }
 func (h trayHandler) Clicked()                    { fire(&h.t.onClick) }
 func (h trayHandler) RightClicked()               { fire(&h.t.onRight) }
 func (h trayHandler) AppearanceChanged()          { fire(&h.t.onAppearance) }
+func (h trayHandler) FileDragOver(over bool)      { fire1(&h.t.onFileDrag, over) }
+func (h trayHandler) FilesDropped(paths []string) { fire1(&h.t.onFileDrop, paths) }
 func (h trayHandler) VisibleChanged(visible bool) { fire1(&h.t.onVisible, visible) }
 
 // NewTray adds an icon to the menu bar or notification area. It must be
@@ -1016,6 +1020,48 @@ func (t *Tray) SetIcon(png []byte, template bool) error {
 	t.do(func(n platform.Tray) { err = n.SetImage(png, template) })
 	return err
 }
+
+// SetIconSize replaces the icon with a PNG image drawn at width × height
+// points (macOS), where SetIcon scales the image to 18 points tall: for
+// icons of another size, or of a width that changes, such as a sparkline.
+// The image's pixels may be at any density: a 2x PNG of 64 × 22 points is
+// 128 × 44 pixels. An empty png removes the image, leaving the title alone.
+// On Windows and Linux, which size tray icons themselves, it is SetIcon.
+func (t *Tray) SetIconSize(png []byte, template bool, width, height int) error {
+	if width < 1 || height < 1 {
+		return errors.New("mygo: Tray.SetIconSize: size must be positive")
+	}
+	var err error
+	t.do(func(n platform.Tray) { err = n.SetImageSize(png, template, width, height) })
+	return err
+}
+
+// SetAccessibilityLabel sets the accessibility label describing an image-only
+// status item (macOS). Other platforms ignore it.
+func (t *Tray) SetAccessibilityLabel(label string) {
+	t.do(func(n platform.Tray) { n.SetAccessibilityLabel(label) })
+}
+
+var trayFileDropOnce sync.Once
+
+// SetFileDropEnabled opts this status icon into native file drops (macOS).
+// Other platforms leave the icon unchanged.
+func (t *Tray) SetFileDropEnabled(enabled bool) {
+	t.do(func(n platform.Tray) {
+		if enabled {
+			trayFileDropOnce.Do(linkTrayFileDrop)
+		}
+		n.SetFileDropEnabled(enabled)
+	})
+}
+
+// OnFileDragOver observes file drag entry and exit over this status icon
+// when file drops are enabled (macOS).
+func (t *Tray) OnFileDragOver(fn func(bool)) func() { return t.onFileDrag.add(fn, false) }
+
+// OnFileDrop receives local file paths dropped onto this status icon when
+// file drops are enabled (macOS).
+func (t *Tray) OnFileDrop(fn func([]string)) func() { return t.onFileDrop.add(fn, false) }
 
 // SetTitle sets the text next to the icon (macOS). Its digits all have
 // the same width, so a number that changes, such as a rate, keeps the
@@ -1409,12 +1455,30 @@ func (n *Notification) ShowContext(ctx context.Context) error {
 	return err
 }
 
-// Close removes the notification.
+// Close removes the notification, unless another one sharing its ID is
+// shown: then that one replaced this one, which is already gone, and
+// closing must not remove the replacement. A notification with the ID of
+// one an earlier run showed, which no notification of this run holds,
+// removes that one.
 func (n *Notification) Close() {
 	notifications.Lock()
+	if current := notifications.byID[n.id]; current != nil && current != n {
+		notifications.Unlock()
+		return
+	}
 	delete(notifications.byID, n.id)
 	notifications.Unlock()
-	onMain(func() { backend().RemoveNotification(n.id) })
+	onMain(func() {
+		// A replacement shown since this Close posted may own the
+		// ID by now: remove only if none does, as the cancellation
+		// cleanup in Show does.
+		notifications.Lock()
+		replaced := notifications.byID[n.id] != nil
+		notifications.Unlock()
+		if !replaced {
+			backend().RemoveNotification(n.id)
+		}
+	})
 }
 
 // ClearNotifications removes the app's notifications, on macOS those of
