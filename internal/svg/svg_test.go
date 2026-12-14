@@ -340,6 +340,51 @@ func TestStyleSheets(t *testing.T) {
 	}
 }
 
+// A selector with many descendant parts over many ancestors matches
+// in polynomial time: twelve a parts over sixty nested a elements
+// used to backtrack exponentially and hang the parse.
+func TestStyleSheetsDeepAncestors(t *testing.T) {
+	deep := func(sel string) string {
+		return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><style>` + sel + `{fill:#f00}</style>` +
+			strings.Repeat("<a>", 60) + `<rect width="1" height="1"/>` + strings.Repeat("</a>", 60) + `</svg>`
+	}
+	for _, tc := range []struct {
+		sel  string
+		want color.RGBA
+	}{
+		{"b a a a a a a a a a a a a rect", color.RGBA{0, 0, 0, 255}}, // no b: no match
+		{"a a a rect", color.RGBA{255, 0, 0, 255}},
+		{"a > rect", color.RGBA{255, 0, 0, 255}},
+		{"b > rect", color.RGBA{0, 0, 0, 255}},
+		{"a a > rect", color.RGBA{255, 0, 0, 255}},
+		{"a :root rect", color.RGBA{0, 0, 0, 255}},                    // :root has no a above it
+		{strings.Repeat("a ", 70) + "rect", color.RGBA{0, 0, 0, 255}}, // more parts than depth
+	} {
+		img := draw(t, deep(tc.sel), 1, 1)
+		if got := at(img, 0, 0); got != tc.want {
+			t.Errorf("%q: %v, want %v", tc.sel, got, tc.want)
+		}
+	}
+	// Strictness and mixed combinators over a shallow chain.
+	shallow := func(sel string, na int) string {
+		return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><style>` + sel + `{fill:#f00}</style>` +
+			strings.Repeat("<a>", na) + `<rect width="1" height="1"/>` + strings.Repeat("</a>", na) + `</svg>`
+	}
+	for i, tc := range []struct {
+		src  string
+		want color.RGBA
+	}{
+		{shallow("a a rect", 1), color.RGBA{0, 0, 0, 255}}, // one a cannot satisfy two parts
+		{shallow("a a rect", 2), color.RGBA{255, 0, 0, 255}},
+		{`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><style>a > g rect{fill:#f00}</style><a><g><a><rect width="1" height="1"/></a></g></a></svg>`, color.RGBA{255, 0, 0, 255}},
+	} {
+		img := draw(t, tc.src, 1, 1)
+		if got := at(img, 0, 0); got != tc.want {
+			t.Errorf("case %d %q: %v, want %v", i, tc.src[:60], got, tc.want)
+		}
+	}
+}
+
 func TestUse(t *testing.T) {
 	img := draw(t, `<svg viewBox="0 0 20 10">
 		<defs><rect id="r" width="5" height="5"/>
@@ -419,6 +464,26 @@ func TestOldEditors(t *testing.T) {
 </svg>`
 	img := draw(t, src, 10, 10)
 	if c := at(img, 5, 5); c != (color.RGBA{0, 0, 255, 255}) {
+		t.Errorf("drawn %v", c)
+	}
+}
+
+// A switch draws what follows a foreignObject, as draw.io's labels have it.
+func TestSwitchForeignObject(t *testing.T) {
+	img := draw(t, `<svg viewBox="0 0 10 10"><switch>
+	<foreignObject width="100%" height="100%" requiredFeatures="http://www.w3.org/TR/SVG11/feature#Extensibility"><div xmlns="http://www.w3.org/1999/xhtml">a</div></foreignObject>
+	<rect width="10" height="10" fill="#00f"/>
+	<rect width="10" height="10" fill="#f00"/>
+</switch></svg>`, 10, 10)
+	if c := at(img, 5, 5); c != (color.RGBA{0, 0, 255, 255}) {
+		t.Errorf("drawn %v", c)
+	}
+	// One that is not displayed is what the switch picks.
+	img = draw(t, `<svg viewBox="0 0 10 10"><switch>
+	<rect width="10" height="10" display="none"/>
+	<rect width="10" height="10" fill="#00f"/>
+</switch></svg>`, 10, 10)
+	if c := at(img, 5, 5); c != (color.RGBA{}) {
 		t.Errorf("drawn %v", c)
 	}
 }
@@ -858,5 +923,43 @@ func TestMarkerVertices(t *testing.T) {
 	// the left, -135 degrees) and the first's (right, 0).
 	if a := vs[0].angle(); math.Abs(a+67.5) > 1e-9 {
 		t.Errorf("the start of a closed subpath turns %v degrees, want -67.5", a)
+	}
+}
+
+// spacingFonts notes the letter spacing of the runs it measures.
+type spacingFonts struct {
+	boxFonts
+	got *float64
+}
+
+func (f spacingFonts) Measure(s string, ft Font) (float64, float64, float64) {
+	*f.got = ft.LetterSpacing
+	return f.boxFonts.Measure(s, ft)
+}
+
+// Letter spacing in ems is of the element's own font size, wherever that is
+// declared: attributes come in no order.
+func TestLetterSpacingEm(t *testing.T) {
+	for _, c := range []struct {
+		attrs string
+		want  float64
+	}{
+		{`font-size="40" letter-spacing="0.1em"`, 4},
+		{`style="letter-spacing:0.1em;font-size:40px"`, 4},
+		{`style="letter-spacing:0.1em;font:40px sans-serif"`, 4},
+		{`style="letter-spacing:10%;font-size:40px"`, 4},
+		{`style="letter-spacing:3px;letter-spacing:wide"`, 3},
+		{`style="letter-spacing:0.1em;letter-spacing:inherit;font-size:40px"`, 2},
+		{`style="letter-spacing:0.1em;letter-spacing:normal"`, 0},
+		{`style="font-size:40px"`, 2}, // inherited as a length
+	} {
+		for range 20 {
+			var got float64
+			drawWith(t, `<svg viewBox="0 0 100 100"><g font-size="20" style="letter-spacing:0.1em"><text x="0" y="50" `+c.attrs+`>a</text></g></svg>`, 100, 100, Options{Fonts: spacingFonts{got: &got}})
+			if math.Abs(got-c.want) > 1e-9 {
+				t.Errorf("%s: letter spacing %v, want %v", c.attrs, got, c.want)
+				break
+			}
+		}
 	}
 }

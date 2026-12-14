@@ -1,7 +1,9 @@
 package mobile
 
 import (
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +20,8 @@ type fakeHost struct {
 
 	mu    sync.Mutex
 	calls []uint64
+	// msgs are the raw bytes of each call, in the order of calls.
+	msgs [][]byte
 	// answer, when set, answers waited calls by number.
 	answer func(op uint64, r *wire.Reader) []byte
 	b      *Backend
@@ -39,6 +43,7 @@ func (h *fakeHost) call(msg []byte) []byte {
 	op := r.Uvarint()
 	h.mu.Lock()
 	h.calls = append(h.calls, op)
+	h.msgs = append(h.msgs, append([]byte(nil), msg...))
 	answer := h.answer
 	h.mu.Unlock()
 	if answer != nil {
@@ -75,6 +80,10 @@ type app struct {
 	ready chan struct{}
 	mu    sync.Mutex
 	posts []func()
+	urls  []string
+	files []string
+	// themes counts ThemeChanged.
+	themes atomic.Int32
 }
 
 func (a *app) Ready() { close(a.ready) }
@@ -87,16 +96,24 @@ func (a *app) Dispatch() {
 		f()
 	}
 }
-func (a *app) QuitRequested() bool                               { return true }
-func (a *app) Terminating()                                      {}
-func (a *app) HotkeyBound(int, string)                           {}
-func (a *app) Activated(bool)                                    {}
-func (a *app) DidBecomeActive()                                  {}
-func (a *app) DidResignActive()                                  {}
-func (a *app) OpenURLs([]string)                                 {}
-func (a *app) OpenFiles([]string)                                {}
+func (a *app) QuitRequested() bool     { return true }
+func (a *app) Terminating()            {}
+func (a *app) HotkeyBound(int, string) {}
+func (a *app) Activated(bool)          {}
+func (a *app) DidBecomeActive()        {}
+func (a *app) DidResignActive()        {}
+func (a *app) OpenURLs(urls []string) {
+	a.mu.Lock()
+	a.urls = append(a.urls, urls...)
+	a.mu.Unlock()
+}
+func (a *app) OpenFiles(files []string) {
+	a.mu.Lock()
+	a.files = append(a.files, files...)
+	a.mu.Unlock()
+}
 func (a *app) MenuItemClicked(int)                               {}
-func (a *app) ThemeChanged()                                     {}
+func (a *app) ThemeChanged()                                     { a.themes.Add(1) }
 func (a *app) DisplaysChanged()                                  {}
 func (a *app) LocaleChanged()                                    {}
 func (a *app) PowerEvent(string)                                 {}
@@ -109,6 +126,12 @@ func (a *app) MemoryWarning()                                    {}
 // startBackend runs a backend with a fake host, its loop on a goroutine of its
 // own, the main thread, and returns them once the app is ready.
 func startBackend(t *testing.T) (*Backend, *fakeHost) {
+	b, h, _ := startBackendApp(t)
+	return b, h
+}
+
+// startBackendApp is startBackend, with the app's handler.
+func startBackendApp(t *testing.T) (*Backend, *fakeHost, *app) {
 	h := newFakeHost(t)
 	theHost = h
 	t.Cleanup(func() { theHost = nil })
@@ -124,12 +147,44 @@ func startBackend(t *testing.T) (*Backend, *fakeHost) {
 		inited <- nil
 		b.Run()
 	}()
-	if err := <-inited; err != nil {
+	if err := wait.For(t, "the app to be initialized", inited); err != nil {
 		t.Fatal(err)
 	}
 	wait.For(t, "the app to be ready", a.ready)
 	t.Cleanup(b.Quit)
-	return b, h
+	return b, h, a
+}
+
+// TestOpenFilesEvent keeps all staged paths in one OnOpenFile delivery.
+func TestOpenFilesEvent(t *testing.T) {
+	_, h, a := startBackendApp(t)
+	h.onUI(func() {
+		deliver(encodeEvent(func(w *wire.Writer) {
+			w.Uvarint(wire.EventOpenURLs)
+			w.Strings([]string{
+				"file:///cache/shared/one%20file.md",
+				"file:///cache/shared/中文.md",
+				"file:///cache/shared/100%2520.md",
+				"file://localhost/cache/shared/localhost.md",
+			})
+		}), true)
+	})
+	wait.Until(t, "the opened files", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return len(a.files) == 4
+	})
+	a.mu.Lock()
+	got := slices.Clone(a.files)
+	a.mu.Unlock()
+	if want := []string{
+		"/cache/shared/one file.md",
+		"/cache/shared/中文.md",
+		"/cache/shared/100%20.md",
+		"/cache/shared/localhost.md",
+	}; !slices.Equal(got, want) {
+		t.Fatalf("opened files %q, want %q", got, want)
+	}
 }
 
 // onMain runs f on the backend's main thread and waits for it.
@@ -258,5 +313,63 @@ func TestMessageBox(t *testing.T) {
 	})
 	if r := wait.For(t, "the answer", got); r != 1 {
 		t.Errorf("Response = %d, want 1", r)
+	}
+}
+
+// A plugin view the host refuses (no view of that type in this app,
+// the Swift host's error reply) must not stay registered as a child
+// of its parent: every retried creation would otherwise leave
+// another dead child behind for the parent's lifetime.
+func TestFailedPluginViewNotRetained(t *testing.T) {
+	b, h := startBackend(t)
+	wh := &winHandler{}
+	var parent *window
+	onMain(b, func() {
+		w, err := b.NewWindow(&platform.WindowOptions{Surface: true}, wh)
+		if err != nil {
+			t.Fatalf("parent window: %v", err)
+		}
+		parent = w.(*window)
+	})
+	h.answer = func(op uint64, r *wire.Reader) []byte {
+		if op != wire.CallCreateWindow {
+			return nil
+		}
+		// The host's refusal of a view type this app lacks.
+		var w wire.Writer
+		w.String("mygo: no view no.such.view in this app")
+		w.Int(0)
+		return w.Buf
+	}
+	for i := range 3 {
+		onMain(b, func() {
+			if _, err := b.makeWindow(&platform.WindowOptions{}, wh, parent, "no.such.view", "{}"); err == nil {
+				t.Fatalf("attempt %d: makeWindow succeeded, want host error", i)
+			}
+		})
+	}
+	if len(parent.children) != 0 {
+		t.Fatalf("after 3 refused plugin views, parent.children has %d dead entries, want 0", len(parent.children))
+	}
+}
+
+// TestMainBeforeInit checks that before Init only the goroutine main runs on
+// passes for the main thread, so that a goroutine main starts before
+// App.Run waits for the app instead of panicking as main would (#3678).
+func TestMainBeforeInit(t *testing.T) {
+	b := &Backend{}
+	if !b.IsMainThread() {
+		t.Error("with no main started, every goroutine should pass for the main thread")
+	}
+	defer mainGoroutine.Store(0)
+	type result struct{ main, off bool }
+	got := make(chan result)
+	go runMain(func() {
+		off := make(chan bool)
+		go func() { off <- b.IsMainThread() }()
+		got <- result{b.IsMainThread(), <-off}
+	})
+	if r := <-got; !r.main || r.off {
+		t.Errorf("main passes for the main thread: %v, a goroutine it starts: %v; want true, false", r.main, r.off)
 	}
 }

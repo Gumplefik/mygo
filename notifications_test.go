@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -85,6 +86,42 @@ func showNotification(t *testing.T, opts NotificationOptions) *Notification {
 func clickNotification(t *testing.T, n *Notification) {
 	t.Helper()
 	onMain(func() { fb.ClickNotification(n.id) })
+}
+
+// A replaced notification's Close removes neither its replacement
+// nor its backend entry: showing a second notification with the
+// same ID replaces the first, and the first closing afterwards (or
+// a never-shown notification with that ID) must leave the shown one
+// and its clicks alone.
+func TestNotificationStaleClose(t *testing.T) {
+	first := showNotification(t, NotificationOptions{ID: "stale-close", Body: "first"})
+	second := showNotification(t, NotificationOptions{ID: "stale-close", Body: "second"})
+	clicked := 0
+	second.OnClick(func() { clicked++ })
+	// A never-shown notification with the shown ID closes nothing.
+	NewNotification(NotificationOptions{ID: "stale-close", Body: "ghost"}).Close()
+	first.Close()
+	if got := fb.Notification("stale-close"); got == nil || got.Body != "second" {
+		t.Fatalf("after the replaced notification closed, shown = %v, want the replacement", got)
+	}
+	clickNotification(t, second)
+	if clicked != 1 {
+		t.Errorf("replacement clicks after stale Close: %d", clicked)
+	}
+}
+
+// A notification of an earlier run, which outlives it, is closed by a
+// new notification with its ID: nothing of this run holds that ID.
+func TestNotificationCloseEarlierRun(t *testing.T) {
+	earlier := showNotification(t, NotificationOptions{ID: "earlier-run", Body: "earlier"})
+	// The run that showed it has ended.
+	notifications.Lock()
+	delete(notifications.byID, earlier.id)
+	notifications.Unlock()
+	NewNotification(NotificationOptions{ID: "earlier-run"}).Close()
+	if got := fb.Notification("earlier-run"); got != nil {
+		t.Fatalf("the earlier run's notification is still shown: %v", got)
+	}
 }
 
 // TestNotificationCloseOnClick: a click reaches the notification's
@@ -172,6 +209,31 @@ func TestNotificationOptionsReachTheBackend(t *testing.T) {
 	if got.Group != "chat:ada" {
 		t.Errorf("Group = %q, want chat:ada", got.Group)
 	}
+	if got.Level != platform.NotificationActive {
+		t.Errorf("Level = %v, want the default, active", got.Level)
+	}
+}
+
+// TestNotificationLevelReachesTheBackend checks that each level reaches
+// the backend as the platform's level of the same name.
+func TestNotificationLevelReachesTheBackend(t *testing.T) {
+	for _, tc := range []struct {
+		level NotificationLevel
+		want  platform.NotificationLevel
+	}{
+		{NotificationActive, platform.NotificationActive},
+		{NotificationPassive, platform.NotificationPassive},
+		{NotificationTimeSensitive, platform.NotificationTimeSensitive},
+	} {
+		n := showNotification(t, NotificationOptions{Title: "level", Level: tc.level})
+		got := fb.Notification(n.id)
+		if got == nil {
+			t.Fatalf("level %v: the notification did not reach the backend", tc.level)
+		}
+		if got.Level != tc.want {
+			t.Errorf("level %v reached the backend as %v, want %v", tc.level, got.Level, tc.want)
+		}
+	}
 }
 
 func TestNotificationSenderSnapshot(t *testing.T) {
@@ -199,6 +261,18 @@ func TestNotificationSenderSnapshot(t *testing.T) {
 	}
 }
 
+func TestNotificationSendersSupported(t *testing.T) {
+	t.Cleanup(func() { fb.NotificationSenders = false })
+	fb.NotificationSenders = false
+	if NotificationSendersSupported() {
+		t.Fatal("NotificationSendersSupported = true when backend reports false")
+	}
+	fb.NotificationSenders = true
+	if !NotificationSendersSupported() {
+		t.Fatal("NotificationSendersSupported = false when backend reports true")
+	}
+}
+
 // TestNotificationImage: the image reaches the backend as it was when the
 // notification was made, as the app may reuse its buffer, and a
 // notification without one gives the backend none.
@@ -217,6 +291,16 @@ func TestNotificationImage(t *testing.T) {
 	if got := fb.Notification(plain.ID()); got.Image != nil {
 		t.Errorf("a notification without an image gave the backend %v", got.Image)
 	}
+}
+
+func TestNotificationImageConcurrent(t *testing.T) {
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			_ = NewNotification(NotificationOptions{Title: "img", Image: []byte{0x89, 'P', 'N', 'G'}})
+		})
+	}
+	wg.Wait()
 }
 
 // TestNotificationIDs: a notification has the ID the app gives it, or one
@@ -258,5 +342,23 @@ func TestAppNotificationClick(t *testing.T) {
 	onMain(func() { fb.ClickNotification("chat:grace") })
 	if want := []string{"notification", "app chat:ada", "app chat:grace"}; !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// TestNotificationsInOrder: the fake backend lists notifications in the
+// order they were shown, one replaced by another of its ID last, as apptest
+// reports them.
+func TestNotificationsInOrder(t *testing.T) {
+	ClearNotifications()
+	t.Cleanup(ClearNotifications)
+	for _, id := range []string{"a", "b", "c", "a"} {
+		showNotification(t, NotificationOptions{ID: id})
+	}
+	var ids []string
+	for _, n := range fb.Notifications() {
+		ids = append(ids, n.ID)
+	}
+	if want := []string{"b", "c", "a"}; !slices.Equal(ids, want) {
+		t.Errorf("notifications %q, want %q", ids, want)
 	}
 }

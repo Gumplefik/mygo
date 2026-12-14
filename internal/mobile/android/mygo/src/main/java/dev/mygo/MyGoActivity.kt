@@ -17,12 +17,14 @@ class MyGoActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         DevLibrary.find(this)
+        HostImpl.applyNightMode(this)
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         lastConfig = Configuration(resources.configuration)
         HostImpl.restoring = HostImpl.restoring || savedInstanceState != null
         HostImpl.attach(this)
         HostImpl.applyBars()
+        HostImpl.activityCreated()
         holdSplash()
         val back = object : OnBackPressedCallback(false) {
             override fun handleOnBackPressed() {
@@ -41,19 +43,23 @@ class MyGoActivity : ComponentActivity() {
         }
         onBackPressedDispatcher.addCallback(this, back)
         HostImpl.backCallback = back
-        HostImpl.updateBack()
+        // The windows an Activity takes over are shown once its decor is attached.
+        window.decorView.post { HostImpl.updateBack() }
         HostImpl.startGo(this, intent)
-        openIntent(intent)
+        openIntent(intent, openURL = savedInstanceState == null)
     }
 
     /**
      * The system's splash stays until the window first draws: holding that back
      * until the app has drawn leaves no moment of an empty surface, black on a
-     * cold start. What shows no first frame goes on after a while.
+     * cold start, and on each Activity after it in a process kept alive, whose
+     * surfaces Go draws on anew (HostImpl.activityCreated). The surface's own
+     * draw waits for Go's frame on it too (SurfaceWindow's
+     * surfaceRedrawNeededAsync). What shows no first frame goes on after a while.
      */
     private fun holdSplash() {
         val content = findViewById<android.view.View>(android.R.id.content)
-        val until = android.os.SystemClock.uptimeMillis() + 4000
+        val until = android.os.SystemClock.uptimeMillis() + SurfaceWindow.FIRST_FRAME_WAIT_MS
         content.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
                 if (!HostImpl.drew && android.os.SystemClock.uptimeMillis() < until) return false
@@ -66,10 +72,10 @@ class MyGoActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        openIntent(intent)
+        openIntent(intent, openURL = true)
     }
 
-    private fun openIntent(intent: Intent?) {
+    private fun openIntent(intent: Intent?, openURL: Boolean) {
         intent ?: return
         PluginHost.onIntent?.invoke(intent)
         // A notification tapped: once, as the Activity is made again with
@@ -78,8 +84,7 @@ class MyGoActivity : ComponentActivity() {
             intent.removeExtra("mygo.notification")
             Go.send(Event.notificationClicked(it))
         }
-        val data = intent.data ?: return
-        if (intent.action == Intent.ACTION_VIEW) Go.send(Event.openURLs(listOf(data.toString())))
+        if (openURL) HostImpl.openIntent(intent)
     }
 
     override fun onResume() {
@@ -98,7 +103,14 @@ class MyGoActivity : ComponentActivity() {
         super.onStop()
     }
 
-    override fun onConfigurationChanged(c: Configuration) {
+    /** The app chose another night mode, below Android 12. */
+    fun nightModeChanged() {
+        if (HostImpl.applyNightMode(this)) onConfigurationChanged(Configuration(resources.configuration))
+    }
+
+    override fun onConfigurationChanged(config: Configuration) {
+        // The system's change brings the system's night mode back.
+        val c = if (HostImpl.applyNightMode(this)) Configuration(resources.configuration) else config
         super.onConfigurationChanged(c)
         val old = lastConfig
         lastConfig = Configuration(c)
@@ -106,6 +118,7 @@ class MyGoActivity : ComponentActivity() {
         val diff = old.diff(c)
         if (diff and (ActivityInfoChanges.UI_MODE or ActivityInfoChanges.FONT_SCALE) != 0) {
             HostImpl.applyBars()
+            Navigation.themeChanged()
             Go.send(Event.themeChanged())
         }
         if (diff and ActivityInfoChanges.LOCALE != 0) Go.send(Event.localeChanged())

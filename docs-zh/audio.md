@@ -31,11 +31,30 @@ hoe.NewPlayer().SetPan(-0.4).SetSpeed(0.95 + rand.Float64()*0.1).Play()
 
 `OpenStream` 在播放时提前约一秒解码文件，适用于音乐和其他长音频；`NewPlayer` 对任意 `Decoder` 也是如此。流的播放器用完后要关闭：关闭它就会关闭文件。声音的播放器则无需关闭。
 
+## 波形
+
+`ReadPeaks` 将解码器读到 EOF，保留每组音频帧的最小值和最大值。它只保留读取缓冲区和峰值摘要，可以用这些峰值在编辑器或播放时间轴中绘制竖线。每组极值涵盖播放器播放的声道（前两个），即使两个声道在混成单声道时会相互抵消，也能保留短促的峰值。
+
+分析时单独打开文件。长音频的峰值可在 UI 线程外计算，并在绘制时复用。
+
+```go
+d, _, err := audio.NewDecoder(f)
+if err != nil {
+	return err
+}
+framesPerPeak := max(1, d.SampleRate()/100) // about 10 ms per bar
+peaks, frameCount, err := audio.ReadPeaks(d, framesPerPeak)
+```
+
+第 `i` 个峰值从解码器起读位置之后的第 `i * framesPerPeak` 帧开始。最后一组可能不足 `framesPerPeak` 帧，解码器也可能没有预先报告长度。用 `frameCount` 确定波形的终点。
+
 ## 播放器
 
 `Player` 可以播放、暂停（`Pause`），并回到开头（`Stop`）；播完后再次 `Play` 会从开头重放。`Seek` 调整播放位置，`Position` 和 `Duration` 给出当前位置和时长，`Playing` 在播放结束时变为 false，游戏可以据此等待音效结束；`OnEnd` 会在此时通过独立的 goroutine 调用回调，例如让播放列表接着播放下一首（循环播放时不会触发结束）。
 
 `Position` 表示播放器实际被听到的位置。输出混音会提前于扬声器发声（见[输出](#输出)），`Position` 也就比已混音的内容滞后同样的时间，因此歌词、进度条或由它绘制的可视化能与声音保持同步：`Pause` 之后，输出还在播放已缓冲的内容，它也会继续前进；而 `Play` 之后，它会等到播放器真正发声。`Seek` 和 `Stop` 则会立刻移动它。
+
+`Err` 返回流解码器遇到的第一个非 `io.EOF` 错误。对 `Sound` 播放器以及正常播放结束的流，它返回 `nil`。一次成功的 `Seek` 会清除流错误。解码器出错后，`OnEnd` 仍会调用监听器，因此播放列表可以检查 `Err`，按错误处理而不是正常推进。
 
 | 设置 | 效果 |
 |---|---|
@@ -45,6 +64,7 @@ hoe.NewPlayer().SetPan(-0.4).SetSpeed(0.95 + rand.Float64()*0.1).Play()
 | `SetPreservesPitch(true)` | 在任何速度下保持音高，如同 HTML 媒体的 `preservesPitch`：1.5× 的语音仍是录制时的嗓音 |
 | `SetLoop(true)` | 在结尾重新开始，没有间隙 |
 | `SetLoopRange(start, end)` | 从 `end` 循环回 `start`：一首曲子的前奏播放一次，然后是它的循环（`end` 为 0 表示结尾） |
+| `SetPrimary(true)` | 输出按这个播放器的采样率播放，采样率变化时重新打开 |
 
 设置方法都返回播放器，以便链式调用。音量变化、暂停和继续都在 5 ms 内渐变，所以不会有咔嗒声。`audio.SetVolume` 设置所有声音的音量。
 
@@ -76,9 +96,10 @@ WAV（8 到 32 位整数 PCM，32 或 64 位浮点）开箱即支持。要启用
 |---|---|---|
 | `audio` | WAV | 内置 |
 | `audio/vorbis` | Ogg Vorbis | [jfreymuth/oggvorbis](https://github.com/jfreymuth/oggvorbis) |
-| `audio/mp3` | MP3 | [hajimehoshi/go-mp3](https://github.com/hajimehoshi/go-mp3) |
+| `audio/mp3` | MP3 | [tphakala/go-mp3](https://github.com/tphakala/go-mp3) |
+| `audio/aiff` | AIFF 和未压缩 AIFF-C | 内置 |
 | `audio/flac` | FLAC，也支持 MP4 容器中的 FLAC | [mewkiz/flac](https://github.com/mewkiz/flac) |
-| `audio/aac` | AAC-LC：支持 MP4（.m4a）和 ADTS（.aac） | [tphakala/go-aac](https://github.com/tphakala/go-aac)，采用 LGPL 许可 |
+| `audio/aac` | AAC-LC：支持 MP4（.m4a）和 ADTS（.aac） | macOS 使用 AudioToolbox，Windows 使用 Media Foundation；其他平台使用 [tphakala/go-aac](https://github.com/tphakala/go-aac) |
 | `audio/mp4` | MP4（.m4a、.mp4、.m4s），含 Apple Lossless（ALAC） | 内置 |
 
 以 ID3 标签开头的文件（MP3 如此，部分 FLAC 和 AAC 文件也如此），按标签之后的格式处理。
@@ -110,7 +131,21 @@ func (t *tone) Read(buf []float32) (int, error) {
 audio.NewPlayer(&tone{}).Play()
 ```
 
-`NewSound` 接收应用一次性计算好的采样。
+`NewSound` 接收应用一次性计算好的采样；`WriteWAV` 再把声音写回 WAV：16 位 PCM，所有系统都能播放。生成音效的工具用它保存音效，任何格式解码出来的声音也可以编码成 WAV：
+
+```go
+s := audio.NewSound(48000, 1, samples)
+f, err := os.Create("tone.wav")
+if err != nil {
+	return err
+}
+defer f.Close()
+if err := s.WriteWAV(f); err != nil {
+	return err
+}
+```
+
+写入时超出 -1 到 1 的采样（混音过载时会有）会被截断，而不是回绕（回绕会爆音），不是数字的采样是静音。
 
 ### MP4
 
@@ -133,11 +168,19 @@ mp4.RegisterCodec("Opus", func(config []byte) (mp4.Codec, error) {
 })
 ```
 
-不支持解码 HE-AAC（AAC+，带 SBR）：这类文件打开会失败，`Decodable` 也会这样表明。go-aac 采用 LGPL 2.1 或更高版本的许可，这一点与 MyGo 不同：导入 `audio/aac` 的应用会链接它，并须遵守 LGPL 对该库的条款；不导入的应用则不受影响。
+不支持解码 HE-AAC（AAC+，带 SBR）：这类文件打开会失败，`Decodable` 也会这样表明。macOS 和 Windows 通过纯 Go 调用系统的 AudioToolbox 或 Media Foundation，因此这两个平台不会链接 LGPL 编解码库。Linux、iOS 和其他平台使用 [tphakala/go-aac](https://github.com/tphakala/go-aac)，该库采用 LGPL 2.1 或更高版本许可。
 
 ## 输出
 
-音频输出在首次播放时打开，全部停止五秒后关闭，因此不播放声音的应用不会占用音频设备。输出采用 48 kHz 立体声，提前混音约 40 ms；其他采样率的播放器在播放时重采样。有效采样率高于 48 kHz 的音频——例如 88.2、96 或 192 kHz 的音频，或加速播放的音频——会先经过低通滤波：20 kHz 以内的频率响应保持平坦，24 kHz 及以上衰减 80 dB，避免这些高频成分混叠为可听音调；每个这样的 96 kHz 播放器约占用 1% 的单核算力。
+音频输出在首次播放时打开，全部停止五秒后关闭，因此不播放声音的应用不会占用音频设备。输出采用立体声，提前混音约 40 ms，采样率由开始播放的那个声音决定：44.1 kHz 的音频不会先被重采样到 48 kHz，系统拿到的就是文件本身的采样率，PipeWire 等系统混音器可以跟随它。其他采样率的播放器在播放时重采样。有效采样率高于输出的音频——例如 88.2、96 或 192 kHz 的音频，或加速播放的音频——会先经过低通滤波：20 kHz 以内的频率响应保持平坦，24 kHz 及以上衰减 80 dB，避免这些高频成分混叠为可听音调；每个这样的 96 kHz 播放器约占用 1% 的单核算力。
+
+同时播放音乐和音效的应用可以把音乐标记为主要的播放器，这样输出就按音乐的采样率播放，音效被混进其中：
+
+```go
+music.SetPrimary(true).Play()
+```
+
+采样率变化时输出会重新打开，并丢弃其中缓冲的内容。`audio.OutputRate` 返回输出当前的采样率。
 
 `audio.SetLatency` 设置混音提前多少，与 Web Audio 的 `latencyHint` 相同：
 

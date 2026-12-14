@@ -2,6 +2,7 @@ package parser
 
 import (
 	"slices"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -87,10 +88,21 @@ func (d *Document) Inlines(i int) []Inline {
 		return nil
 	}
 	b.inlOK = true
-	text, _ := d.contentOf(i)
-	if b.segB > b.segA && i != d.tail {
+	if len(d.oldInl) != 0 && b.segB > b.segA && i != d.tail {
+		text, _ := d.contentOf(i)
 		at := int(d.segs[b.segA].start)
-		for _, o := range d.oldInl {
+		// A table edit can leave thousands of cells in source order.
+		// Keep the simple scan for paragraphs and headings.
+		old := d.oldInl
+		if b.Kind == TableCell && len(old) > 1 {
+			k := sort.Search(len(old), func(k int) bool { return old[k].at >= at })
+			old = old[k:]
+		}
+		for k := range old {
+			o := &old[k]
+			if o.at > at {
+				break
+			}
 			if o.at == at && o.text == text && !o.healed && slices.Equal(o.segs, d.segsOf(b)) {
 				b.inl, b.labels, b.rev = o.inl, o.labels, o.rev
 				return b.inl
@@ -551,7 +563,9 @@ func (ip *inlineParser) scanCloseBackticks(n int) int {
 			j++
 		}
 		m := j - i
-		if m <= maxBackticks {
+		// Once a scan reached the end, each length's last run is known;
+		// a scan that stops sooner must not take it back.
+		if m <= maxBackticks && !ip.scannedBackticks {
 			ip.backticks[m] = i
 		}
 		if m == n {
@@ -595,17 +609,23 @@ func (ip *inlineParser) parseDollar() bool {
 	if ip.ext&ExtDollarMath == 0 {
 		return false
 	}
-	// A dollar followed by a space or a digit is money, not math.
-	if start+1 >= len(s) || s[start+1] == ' ' || s[start+1] == '\t' || s[start+1] == '\n' || isASCIIDigit(s[start+1]) {
+	// A dollar followed by a space is money, not math.
+	if start+1 >= len(s) || s[start+1] == ' ' || s[start+1] == '\t' || s[start+1] == '\n' {
 		return false
 	}
 	if ip.noDollar >= 0 && start >= ip.noDollar {
 		return false
 	}
+	// A dollar followed by a digit opens math ($1+z$, $4$) as in Pandoc,
+	// but it is money ($5 and $10, $5-$10, $5 and $x$) unless the next
+	// dollar closes it: one that can't ends the span here, and later
+	// dollars of the line still open math. Unclosed, it heals as text.
+	digit := isASCIIDigit(s[start+1])
 	j := start + 1
+	stopped := false
 	defer func() {
 		ip.d.steps += j - start
-		if ip.pos == start {
+		if ip.pos == start && !stopped {
 			ip.noDollar = start
 		}
 	}()
@@ -619,6 +639,10 @@ func (ip *inlineParser) parseDollar() bool {
 			}
 		case '$':
 			if s[j-1] == ' ' || s[j-1] == '\t' || s[j-1] == '\n' || j+1 < len(s) && isASCIIDigit(s[j+1]) {
+				if digit {
+					stopped = true
+					return false
+				}
 				continue
 			}
 			n := ip.newNode(Math, s[start+1:j], start, j+1)
@@ -627,7 +651,7 @@ func (ip *inlineParser) parseDollar() bool {
 			return true
 		}
 	}
-	if ip.openDollar < 0 {
+	if ip.openDollar < 0 && !digit {
 		ip.openDollar = start
 	}
 	return false

@@ -3,6 +3,8 @@ package richtext
 import (
 	"crypto/rand"
 	"encoding/json"
+	"iter"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -73,14 +75,14 @@ var (
 )
 
 // encodeClip returns t in the clipboard's format.
-func encodeClip(t Text) []byte {
+func encodeClip(t Text, paras []Paragraph) []byte {
 	name := process + "-" + strconv.FormatUint(copyName.Add(1), 36)
 	if old, ok := lastCopy.Load().(string); ok {
 		copies.Delete(old)
 	}
 	copies.Store(name, t)
 	lastCopy.Store(name)
-	c := clipOf(t)
+	c := clipOf(slices.All(paras), len(paras))
 	c.Copy = name
 	for i := range c.Paragraphs {
 		// IDs are the app's, of paragraphs where they are: a paste
@@ -95,7 +97,9 @@ func encodeClip(t Text) []byte {
 // save it: paragraphs of a style each, of runs of text and attributes.
 // Attachments keep their names, URLs and sizes; images and drawings are
 // the app's to save.
-func (t Text) MarshalJSON() ([]byte, error) { return json.Marshal(clipOf(t)) }
+func (t Text) MarshalJSON() ([]byte, error) {
+	return json.Marshal(clipOf(t.Paragraphs(), t.ParagraphCount()))
+}
 
 // UnmarshalJSON reads what MarshalJSON wrote.
 func (t *Text) UnmarshalJSON(b []byte) error {
@@ -107,14 +111,14 @@ func (t *Text) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// clipOf returns the JSON form of t.
-func clipOf(t Text) clipText {
-	var c clipText
-	for _, p := range t.Paragraphs() {
-		cp := clipParagraph{Style: p.Style}
+// clipOf returns the JSON form of the paragraphs.
+func clipOf(paras iter.Seq2[int, Paragraph], n int) clipText {
+	c := clipText{Paragraphs: make([]clipParagraph, 0, n)}
+	for _, p := range paras {
+		cp := clipParagraph{Style: p.Style, Runs: make([]clipRun, 0, len(p.Runs))}
 		for _, r := range p.Runs {
 			a := r.Attributes
-			cr := clipRun{Text: r.Text, Attributes: clipAttributes{
+			cr := clipRun{Text: newlines(r.Text), Attributes: clipAttributes{
 				Font: a.Font, Size: a.Size, Weight: a.Weight, Italic: a.Italic, Underline: a.Underline,
 				Strikethrough: a.Strikethrough, Code: a.Code, Link: a.Link, Tag: a.Tag,
 			}}
@@ -168,7 +172,7 @@ func (c clipText) text() Text {
 			if at := cr.Attachment; at != nil {
 				a.Attachment = &Attachment{Name: at.Name, URL: at.URL, Width: side(at.Width), Height: side(at.Height)}
 			}
-			p.Runs = append(p.Runs, Run{Text: cr.Text, Attributes: a})
+			p.Runs = append(p.Runs, Run{Text: lineBreaks(cr.Text), Attributes: a})
 		}
 		paras = append(paras, p)
 	}
@@ -180,81 +184,34 @@ func (c clipText) text() Text {
 
 // PlainText returns t as plain text, its attachments left out.
 func (t Text) PlainText() string {
-	return strings.ReplaceAll(t.String(), string(ObjectReplacement), "")
+	return newlines(strings.ReplaceAll(t.String(), string(ObjectReplacement), ""))
+}
+
+// newlines writes the line breaks within paragraphs (LineSeparator) of s
+// as newlines.
+func newlines(s string) string {
+	return strings.ReplaceAll(s, string(LineSeparator), "\n")
+}
+
+// lineBreaks reads the newlines of a run of the clipboard's JSON as the
+// line breaks within its paragraph (LineSeparator).
+func lineBreaks(s string) string {
+	if !strings.ContainsAny(s, "\r\n") {
+		return s
+	}
+	s = strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(s)
+	return strings.ReplaceAll(s, "\n", string(LineSeparator))
 }
 
 // clipboardData returns t as the clipboard takes it: in the format of
 // the editor, as HTML and as plain text.
 func clipboardData(t Text) transfer.Data {
+	// Both encoders need the same paragraphs. Walk the rope only once
+	// to split the selection into styled runs.
+	paras := t.collectParagraphs()
 	return transfer.New(transfer.NewItem(
-		transfer.Bytes(Format, encodeClip(t)),
-		transfer.Bytes(transfer.HTML, []byte(t.HTML())),
+		transfer.Bytes(Format, encodeClip(t, paras)),
+		transfer.Bytes(transfer.HTML, []byte(paragraphsHTML(paras))),
 		transfer.Bytes(transfer.Text, []byte(t.PlainText())),
 	))
-}
-
-// copySelection puts the selection on the clipboard.
-func (v *view) copySelection() {
-	a, z := v.selection()
-	if a == z {
-		return
-	}
-	v.services.WriteClipboardData(clipboardData(v.shown.Slice(a, z)))
-}
-
-// paste replaces the selection with what the clipboard holds: the richest
-// format the editor reads, or its plain text in the typing attributes when
-// matching the style.
-func (v *view) paste(matchStyle bool) {
-	var t Text
-	ok := false
-	if !matchStyle {
-		d := v.services.ReadClipboardData(Format, transfer.HTML, RTF, transfer.Markdown, transfer.Text)
-		if b, err := d.Read(Format); err == nil {
-			t, ok = decodeClip(b)
-		}
-		if !ok {
-			if b, err := d.Read(transfer.HTML); err == nil && len(b) > 0 {
-				t, ok = ParseHTML(string(b)), true
-			}
-		}
-		if !ok {
-			// TextEdit, Pages and WordPad copy RTF without HTML.
-			if b, err := d.Read(RTF); err == nil && len(b) > 0 {
-				t, ok = ParseRTF(b), true
-			}
-		}
-		if !ok {
-			// Markdown apps and Markdown views copy it.
-			if b, err := d.Read(transfer.Markdown); err == nil && len(b) > 0 {
-				t, ok = ParseMarkdown(string(b)), true
-			}
-		}
-		if !ok {
-			if b, err := d.Read(transfer.Text); err == nil && len(b) > 0 {
-				v.insert(string(b))
-				return
-			}
-		}
-	}
-	if !ok {
-		s := v.services.ReadClipboard()
-		if s != "" {
-			v.insert(s)
-		}
-		return
-	}
-	v.record(false)
-	d := v.doc
-	d.lock()
-	v.lockedSync()
-	a, z := v.selection() // as the sync moved it
-	v.lockedPublish()
-	v.lockedEdit(func(e *Edit) { e.Replace(a, z, t) })
-	caret := a + t.Len()
-	v.selAnchor, v.caret = caret, caret
-	d.anchor, d.caret = caret, caret
-	d.mu.Unlock()
-	v.mode, v.coalesce = newStep, false
-	v.reveal = true
 }

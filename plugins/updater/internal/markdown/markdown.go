@@ -62,20 +62,25 @@ type Inline struct {
 	URL string
 }
 
+// maxNestDepth bounds how deep quotes and lists may nest. Past it
+// they flatten to text: notes are server-supplied, and unbounded
+// recursion here is a fatal stack overflow, not a recoverable panic.
+const maxNestDepth = 32
+
 // Parse parses release notes.
 func Parse(src string) []Block {
 	src = strings.ReplaceAll(src, "\r\n", "\n")
 	src = strings.ReplaceAll(src, "\t", "    ")
-	return parseBlocks(strings.Split(src, "\n"))
+	return parseBlocks(strings.Split(src, "\n"), 0)
 }
 
 // parseBlocks parses lines as blocks.
-func parseBlocks(lines []string) []Block {
+func parseBlocks(lines []string, depth int) []Block {
 	var blocks []Block
 	var para []string
 	flush := func() {
 		if len(para) > 0 {
-			blocks = append(blocks, Block{Kind: Paragraph, Inlines: parseInline(strings.Join(para, "\n"))})
+			blocks = append(blocks, Block{Kind: Paragraph, Inlines: parseInline(strings.Join(para, "\n"), 0)})
 			para = nil
 		}
 	}
@@ -99,7 +104,7 @@ func parseBlocks(lines []string) []Block {
 			flush()
 			n := heading(trimmed)
 			text := strings.TrimRight(strings.TrimSpace(trimmed[n:]), "#")
-			blocks = append(blocks, Block{Kind: Heading, Level: n, Inlines: parseInline(strings.TrimSpace(text))})
+			blocks = append(blocks, Block{Kind: Heading, Level: n, Inlines: parseInline(strings.TrimSpace(text), 0)})
 			i++
 		case isRule(trimmed):
 			flush()
@@ -112,12 +117,16 @@ func parseBlocks(lines []string) []Block {
 				q := strings.TrimPrefix(strings.TrimSpace(lines[i]), ">")
 				quote = append(quote, strings.TrimPrefix(q, " "))
 			}
-			blocks = append(blocks, Block{Kind: Quote, Blocks: parseBlocks(quote)})
+			if depth < maxNestDepth {
+				blocks = append(blocks, Block{Kind: Quote, Blocks: parseBlocks(quote, depth+1)})
+			} else {
+				blocks = append(blocks, Block{Kind: Paragraph, Inlines: parseInline(strings.Join(quote, "\n"), 0)})
+			}
 		default:
-			if _, _, ok := listMarker(line); ok && (len(para) == 0 || startsList(line)) {
+			if _, _, ok := listMarker(line); ok && depth < maxNestDepth && (len(para) == 0 || startsList(line)) {
 				flush()
 				var list Block
-				list, i = parseList(lines, i)
+				list, i = parseList(lines, i, depth)
 				blocks = append(blocks, list)
 				continue
 			}
@@ -131,7 +140,7 @@ func parseBlocks(lines []string) []Block {
 
 // parseList parses the list starting at lines[i] and returns it with the
 // index of the line after it.
-func parseList(lines []string, i int) (Block, int) {
+func parseList(lines []string, i int, depth int) (Block, int) {
 	indent, ordered, _ := listMarker(lines[i])
 	list := Block{Kind: List, Ordered: ordered}
 	for i < len(lines) {
@@ -170,7 +179,7 @@ func parseList(lines []string, i int) (Block, int) {
 		for len(item) > 0 && item[len(item)-1] == "" {
 			item = item[:len(item)-1]
 		}
-		list.Items = append(list.Items, parseBlocks(item))
+		list.Items = append(list.Items, parseBlocks(item, depth+1))
 	}
 	return list, i
 }
@@ -259,15 +268,38 @@ func isRule(t string) bool {
 	return n >= 3
 }
 
-// inlines collects the inlines of a text, merging runs of text.
-type inlines []Inline
+// maxInlineDepth bounds how deep links and emphasis may nest:
+// past it the rest is text. It also bounds parseLink's bracket
+// scan, so bracket floods bail early instead of rescanning per '['.
+const maxInlineDepth = 32
 
-func (in *inlines) text(s string) {
-	if n := len(*in); n > 0 && (*in)[n-1].Kind == Text {
-		(*in)[n-1].Text += s
-		return
+// inlines collects the inlines of a text, merging runs of text. The
+// run being collected is a builder: notes come from the update feed, and
+// growing a string per character would take quadratic time.
+type inlines struct {
+	list []Inline
+	run  strings.Builder
+}
+
+func (in *inlines) text(s string) { in.run.WriteString(s) }
+
+// add adds an inline other than text, after the run of text before it.
+func (in *inlines) add(x Inline) {
+	in.flush()
+	in.list = append(in.list, x)
+}
+
+func (in *inlines) flush() {
+	if in.run.Len() > 0 {
+		in.list = append(in.list, Inline{Kind: Text, Text: in.run.String()})
+		in.run.Reset()
 	}
-	*in = append(*in, Inline{Kind: Text, Text: s})
+}
+
+// done returns the inlines collected.
+func (in *inlines) done() []Inline {
+	in.flush()
+	return in.list
 }
 
 // link adds children linked to href, or the children alone when the URL is
@@ -278,16 +310,19 @@ func (in *inlines) link(href string, children []Inline) {
 			if c.Kind == Text {
 				in.text(c.Text)
 			} else {
-				*in = append(*in, c)
+				in.add(c)
 			}
 		}
 		return
 	}
-	*in = append(*in, Inline{Kind: Link, URL: href, Children: children})
+	in.add(Inline{Kind: Link, URL: href, Children: children})
 }
 
 // parseInline parses the text of a paragraph or heading.
-func parseInline(s string) []Inline {
+func parseInline(s string, depth int) []Inline {
+	if depth >= maxInlineDepth {
+		return []Inline{{Kind: Text, Text: s}}
+	}
 	var in inlines
 	for i := 0; i < len(s); {
 		c := s[i]
@@ -304,7 +339,7 @@ func parseInline(s string) []Inline {
 			n := run(s[i:], '`')
 			if end := strings.Index(s[i+n:], s[i:i+n]); end >= 0 {
 				code := strings.TrimSpace(strings.ReplaceAll(s[i+n:i+n+end], "\n", " "))
-				in = append(in, Inline{Kind: CodeSpan, Text: code})
+				in.add(Inline{Kind: CodeSpan, Text: code})
 				i += n + end + n
 				continue
 			}
@@ -322,7 +357,7 @@ func parseInline(s string) []Inline {
 				if image {
 					children = []Inline{{Kind: Text, Text: text}}
 				} else {
-					children = parseInline(text)
+					children = parseInline(text, depth+1)
 				}
 				in.link(href, children)
 				i = start + n
@@ -349,7 +384,7 @@ func parseInline(s string) []Inline {
 					if n == 2 {
 						kind = Strong
 					}
-					in = append(in, Inline{Kind: kind, Children: parseInline(rest[:end])})
+					in.add(Inline{Kind: kind, Children: parseInline(rest[:end], depth+1)})
 					i += n + end + n
 					continue
 				}
@@ -374,7 +409,7 @@ func parseInline(s string) []Inline {
 		in.text(s[i : i+size])
 		i += size
 	}
-	return in
+	return in.done()
 }
 
 // parseLink parses "[text](url)" or `[text](url "title")` at the start of
@@ -388,6 +423,9 @@ func parseLink(s string) (text, href string, n int, ok bool) {
 			i++
 		case '[':
 			depth++
+			if depth > maxInlineDepth {
+				return "", "", 0, false
+			}
 		case ']':
 			if depth--; depth == 0 {
 				end = i

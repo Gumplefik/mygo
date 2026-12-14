@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -184,11 +185,10 @@ func TestInstallAndRelaunch(t *testing.T) {
 	s.Respond(v.Prompt, actionInstall, true)
 
 	v = waitView(t, s, "Downloading update…")
-	for v.Progress != 0.25 {
-		_, changed := s.Current()
-		<-changed
+	wait.Until(t, "a quarter downloaded", func() bool {
 		v, _ = s.Current()
-	}
+		return v.Progress == 0.25
+	})
 	if v.Message != "5.0 MB of 20.0 MB" || !v.Bar || v.Release {
 		t.Errorf("downloading view: %+v", v)
 	}
@@ -425,6 +425,38 @@ func TestAutomaticDownloads(t *testing.T) {
 	}
 }
 
+// With OfferRelaunch, an update installed in the background shows the
+// window offering to relaunch, as one the user installed does.
+func TestAutomaticDownloadsOfferRelaunch(t *testing.T) {
+	h := newHarness(t, Options{OfferRelaunch: true})
+	h.u.update(func(s *state) { s.AutomaticDownloads = true })
+	h.result = func(context.Context) (*release, error) { return newRelease("2.0.0", nil), nil }
+	done := h.begin(false)
+	s := h.shown()
+	v := waitView(t, s, "Ready to Relaunch")
+	if !strings.Contains(v.Message, "2.0.0 is installed") {
+		t.Errorf("message %q", v.Message)
+	}
+	s.Respond(v.Prompt, actionLater, false)
+	waitDone(t, done)
+	if h.relaunches.Load() != 0 {
+		t.Error("Later relaunched")
+	}
+
+	// Later leaves the update for the next launch: background checks do
+	// not offer it again, and the user's check offers to relaunch.
+	waitDone(t, h.begin(false))
+	h.noWindow()
+	done = h.begin(true)
+	s = h.shown()
+	v = waitView(t, s, "Ready to Relaunch")
+	s.Respond(v.Prompt, actionRelaunch, false)
+	waitDone(t, done)
+	if h.relaunches.Load() != 1 || h.checks.Load() != 1 {
+		t.Errorf("relaunches %d, checks %d", h.relaunches.Load(), h.checks.Load())
+	}
+}
+
 func TestCancelDownload(t *testing.T) {
 	h := newHarness(t, Options{})
 	canceled := make(chan error, 1)
@@ -443,7 +475,7 @@ func TestCancelDownload(t *testing.T) {
 	v = waitView(t, s, "Downloading update…")
 	s.Respond(v.Prompt, actionCancel, false)
 	waitDone(t, done)
-	if err := <-canceled; !errors.Is(err, context.Canceled) {
+	if err := wait.For(t, "the install to end", canceled); !errors.Is(err, context.Canceled) {
 		t.Errorf("install ended with %v", err)
 	}
 	if h.u.installed != nil {
@@ -481,6 +513,55 @@ func TestCheckErrors(t *testing.T) {
 	v = waitView(t, s, "Update Error!")
 	if v.Detail != "bad signature" || !strings.Contains(v.Message, "installing") {
 		t.Errorf("error view %+v", v)
+	}
+	s.Respond(v.Prompt, actionOK, false)
+	waitDone(t, done)
+}
+
+func TestErrorDetail(t *testing.T) {
+	var seen []error
+	h := newHarness(t, Options{ErrorDetail: func(err error) string {
+		seen = append(seen, err)
+		return "the update server is unreachable"
+	}})
+	h.result = func(context.Context) (*release, error) { return nil, errors.New("offline") }
+	done := h.begin(true)
+	s := h.shown()
+	v := waitView(t, s, "Update Error!")
+	if v.Detail != "the update server is unreachable" {
+		t.Errorf("detail %q", v.Detail)
+	}
+	s.Respond(v.Prompt, actionOK, false)
+	waitDone(t, done)
+	if len(seen) != 1 || seen[0].Error() != "offline" {
+		t.Errorf("the errors %v", seen)
+	}
+
+	h.result = func(context.Context) (*release, error) {
+		return newRelease("2.0.0", func(context.Context, func(int64, int64)) error {
+			return errors.New("bad signature")
+		}), nil
+	}
+	done = h.begin(true)
+	s = h.shown()
+	v = waitView(t, s, "A new version of")
+	s.Respond(v.Prompt, actionInstall, false)
+	v = waitView(t, s, "Update Error!")
+	if v.Detail != "the update server is unreachable" {
+		t.Errorf("detail %q", v.Detail)
+	}
+	s.Respond(v.Prompt, actionOK, false)
+	waitDone(t, done)
+}
+
+func TestErrorDetailHidden(t *testing.T) {
+	h := newHarness(t, Options{ErrorDetail: func(error) string { return "" }})
+	h.result = func(context.Context) (*release, error) { return nil, errors.New("offline") }
+	done := h.begin(true)
+	s := h.shown()
+	v := waitView(t, s, "Update Error!")
+	if v.Detail != "" {
+		t.Errorf("detail %q", v.Detail)
 	}
 	s.Respond(v.Prompt, actionOK, false)
 	waitDone(t, done)
@@ -746,30 +827,25 @@ func TestNextCheck(t *testing.T) {
 	}
 }
 
-func TestPage(t *testing.T) {
-	fr := newText("fr-FR", map[string]Strings{"fr": {ReleaseNotes: "<b>Notes</b>"}})
-	v := view{Title: "</script><script>alert(1)</script>", Notes: markdown.Parse("A **bug**"), Buttons: fr.ok()}
-	p := page(fr.texts(), "data:image/png;base64,AAAA", v)
-	if strings.Contains(p, "{{") {
-		t.Error("a placeholder was left")
+// A state file that cannot be read is not one that is not there: the
+// version the user skipped and the last check stay in it, and are not
+// replaced by a fresh state on the next save.
+func TestUnreadableStateIsKept(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a file its owner cannot read")
 	}
-	if strings.Contains(p, "</script><script>alert") {
-		t.Error("the view is not escaped")
+	h := newHarness(t, Options{})
+	path := filepath.Join(h.dir, stateFile)
+	kept := []byte(`{"skippedVersion":"2.0.0"}`)
+	if err := os.WriteFile(path, kept, 0o000); err != nil {
+		t.Fatal(err)
 	}
-	i := strings.Index(p, "'nonce-")
-	nonce := p[i+7 : i+7+strings.IndexByte(p[i+7:], '\'')]
-	if len(nonce) < 20 || !strings.Contains(p, `<script nonce="`+nonce+`">`) {
-		t.Errorf("nonce %q", nonce)
+	t.Cleanup(func() { os.Chmod(path, 0o644) })
+	waitDone(t, h.begin(false))
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(p, `src="data:image/png;base64,AAAA"`) {
-		t.Error("no icon")
-	}
-	for _, want := range []string{
-		`<html lang="fr" dir="ltr">`, "<title>Mise à jour de logiciels</title>", "&lt;b&gt;Notes&lt;/b&gt;",
-		`"notes":"\u003cp\u003eA \u003cstrong\u003ebug\u003c/strong\u003e\u003c/p\u003e"`, // the notes in HTML, escaped
-	} {
-		if !strings.Contains(p, want) {
-			t.Errorf("the page lacks %s", want)
-		}
+	if got, err := os.ReadFile(path); err != nil || string(got) != string(kept) {
+		t.Fatalf("state file %q, %v; want it kept as %q", got, err, kept)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/internal/wait"
 )
 
 type testDriver struct {
@@ -46,7 +47,7 @@ func TestWatch(t *testing.T) {
 	if err := w.Add(platform.FileWatchTarget{ID: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Add(platform.FileWatchTarget{ID: 0}); err != platform.ErrUnsupported {
+	if err := w.Add(platform.FileWatchTarget{ID: 0}); !errors.Is(err, platform.ErrUnsupported) {
 		t.Fatalf("Add = %v", err)
 	}
 	w.Remove(1)
@@ -56,7 +57,7 @@ func TestWatch(t *testing.T) {
 	if err := w.Add(platform.FileWatchTarget{ID: 3}); err != nil {
 		t.Fatal(err)
 	}
-	if n := <-notices; n.Target != 1 {
+	if n := wait.For(t, "the notice", notices); n.Target != 1 {
 		t.Fatalf("notice %+v", n)
 	}
 	// An error from Wait ends the watch, and is the last notice.

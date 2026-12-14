@@ -11,6 +11,7 @@ import (
 
 	"github.com/egoist/mygo/internal/rope"
 	"github.com/egoist/mygo/internal/text"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -20,14 +21,20 @@ import (
 // with the colors of their tokens, in the bold and italic faces their
 // styles ask for. An editor has one; a diff one per side.
 type view struct {
+	// semantic are the colors given over the highlighter's.
+	semantic semanticTokens
 	buf      *Buffer
 	text     rope.Text
 	version  uint64
 	hl       Highlighter // the buffer's, as of the last frame
 	hlGen    int         // counts the highlighters the view had
 	readOnly bool
+	// depths are how deep the brackets nest at the lines, and indents
+	// those of the lines, for the headers of scopes.
+	depths  bracketDepths
+	indents lineIndents
 
-	font       ui.Font
+	font       Font
 	style      text.Style
 	lineHeight float32
 	ascent     float32
@@ -37,22 +44,29 @@ type view struct {
 	tabSize    int
 	wrap       bool
 	wrapWidth  float32
-	scale      float32
-	theme      *Theme
+	// wrapIndentMode is where the rows after a wrapped line's first start.
+	wrapIndentMode WrapIndent
+	scale          float32
+	theme          *Theme
 	// sys is the text system of the window the editor draws in, which
 	// build sets of the context each frame: a Tester's window shapes
 	// apart from the others' shared system (#1722). A view styled before
 	// a frame built it shapes in the shared one.
 	sys *text.System
-	// faces are the faces of the kinds of tokens, by the theme; styled
-	// tells whether any is not the regular one.
-	faces  [tokenKinds]uint8
-	styled bool
+	// faces maps each TokenKind to its index in faceTable (0 is the line's
+	// regular face); styled tells whether any token uses a non-regular face.
+	// hasDecorations tells whether any token draws underline or strikethrough.
+	faces          [tokenKinds]uint8
+	faceTable      []tokenFace
+	styled         bool
+	hasDecorations bool
 
 	heights heights
 	// inlays are texts shown in lines that are not part of them, sorted
 	// by offset.
 	inlays []inlay
+	// inlayScratch keeps the inlays before they are set (keepInlays).
+	inlayScratch []inlay
 	// repls are the ranges of the text shown as something else, sorted
 	// and apart (State.SetReplacements), and replScratch the slice the
 	// next are kept in. replHidden are the lines they hide, while
@@ -65,12 +79,33 @@ type view struct {
 	replHidden              []lineSpan
 	replHiddenOK            bool
 	contents                int
+	// replVersion changes only when replacement layout or source changes.
+	replVersion uint64
+	// blocks are the app's elements between lines, sorted by where they
+	// go (State.SetBlocks), and blockScratch the slice the next are kept
+	// in; nextBlock is the last id given. blockKeys is a scratch map of
+	// the blocks' keys, kept so that setting keyed blocks again allocates
+	// nothing. rows are what they take in the heights, as of rowsHeight,
+	// rowsFolded and rowsRepls, unless block identity, order, line,
+	// placement or effective height changed.
+	blocks, blockScratch appBlocks
+	nextBlock            int
+	blockKeys            map[any]int
+	rows                 []block
+	rowsHeight           float32
+	rowsFolded           []lineSpan // independent snapshot of the fold cache
+	rowsRepls            uint64
+	blocksStale          bool
 
-	lines   lineCache
-	shaped  shapeCache
+	lines  lineCache
+	shaped shapeCache
+	// laidOut counts the lines laid out anew, for tests' budgets.
+	laidOut int
 	widths  charWidths
-	maxLine float32 // the widest line laid out, for scrolling sideways
-	wrapAt  int     // the next line to measure the wraps of
+	// measured are the widths of the widest lines laid out, which the
+	// content scrolls sideways through.
+	measured lineWidths
+	wrapAt   int // the next line to measure the wraps of
 	// wrapHidden are the lines hidden as wraps were measured last, which
 	// were left: lines shown since are measured anew.
 	wrapHidden []lineSpan
@@ -81,9 +116,9 @@ type view struct {
 	faceScratch []faceRun
 	spanScratch []text.Span
 
-	// faceWidths measure the bold and italic faces, by face, as widths
-	// does the regular one (faceWidths[0] is unused).
-	faceWidths [4]charWidths
+	// faceWidths measure non-regular token faces by faceTable index, as
+	// widths does the regular one (faceWidths[0] is unused).
+	faceWidths []charWidths
 	// lineStyles are the app's styles of lines, sorted by line
 	// (State.SetLineStyles), laid out by the views of styleViews, one per
 	// font and line height, which styleGen marks in use; stylesDirty asks
@@ -171,14 +206,35 @@ type rowPiece struct {
 
 const pieceBytes = 2048
 
-// The faces of text: the font's regular one, or bold, italic or both,
-// as the styles of tokens ask.
-const (
-	faceBold uint8 = 1 << iota
-	faceItalic
-)
+// tokenFace holds the shaping-affecting attributes of a TokenStyle.
+// Zero value is the line's regular face.
+type tokenFace struct {
+	bold          bool
+	italic        bool
+	font          string
+	sizeScale     float32
+	baselineShift float32
+}
 
-// faceRun is a run of a line's displayed text in a face, up to the
+func normalizeTokenFace(ts TokenStyle) tokenFace {
+	scale := ts.SizeScale
+	if math.IsNaN(float64(scale)) || math.IsInf(float64(scale), 0) || scale <= 0 || scale == 1 {
+		scale = 0
+	}
+	shift := ts.BaselineShift
+	if math.IsNaN(float64(shift)) || math.IsInf(float64(shift), 0) || shift == 0 {
+		shift = 0
+	}
+	return tokenFace{
+		bold:          ts.Bold,
+		italic:        ts.Italic,
+		font:          ts.Font,
+		sizeScale:     scale,
+		baselineShift: shift,
+	}
+}
+
+// faceRun is a run of a line's displayed text in a faceTable entry, up to the
 // displayed byte end; bytes past the last run are regular. A run of obj
 // is of inline objects that wide, the elements replacements show.
 type faceRun struct {
@@ -199,6 +255,8 @@ type shapeCache struct {
 	style     text.Style
 	sys       *text.System
 	prev, cur map[shapeKey]*text.Layout
+	// shaped counts the texts shaped, for tests' budgets.
+	shaped int
 }
 
 // shapeKey is a text and the spans of its faces (text.EncodeSpans).
@@ -225,6 +283,7 @@ func (c *shapeCache) getSpans(s, spans string, style text.Style) *text.Layout {
 		return l
 	}
 	l := shapeText(orShared(c.sys), text.Params{Text: s, Style: style, NoWrap: true, KeepSpaces: true, Spans: spans})
+	c.shaped++
 	c.cur[k] = l
 	return l
 }
@@ -240,6 +299,20 @@ func orShared(sys *text.System) *text.System {
 		return text.Shared()
 	}
 	return sys
+}
+
+// keep holds l, a layout the cache gave, as if this frame had asked for
+// it: a piece of a line laid out in an earlier frame does not ask for its
+// shape as it shows, which would leave the cache and be shaped again when
+// an edit lays the lines out anew.
+func (c *shapeCache) keep(l *text.Layout) {
+	if l.Params.Style != c.style {
+		return
+	}
+	if c.cur == nil {
+		c.cur = map[shapeKey]*text.Layout{}
+	}
+	c.cur[shapeKey{l.Params.Text, l.Params.Spans}] = l
 }
 
 func (c *shapeCache) endFrame() {
@@ -328,10 +401,13 @@ func (w *charWidths) width(s string) float32 {
 
 // widthsOf returns the widths of a face.
 func (v *view) widthsOf(face uint8) *charWidths {
-	if face == 0 {
+	if face == 0 || int(face) >= len(v.faceTable) {
 		return &v.widths
 	}
-	w := &v.faceWidths[face&3]
+	if len(v.faceWidths) <= int(face) {
+		v.faceWidths = append(v.faceWidths, make([]charWidths, int(face)+1-len(v.faceWidths))...)
+	}
+	w := &v.faceWidths[face]
 	w.reset(v.faceStyle(face), v.sys)
 	return w
 }
@@ -339,10 +415,20 @@ func (v *view) widthsOf(face uint8) *charWidths {
 // faceStyle returns the style of the editor's font in a face.
 func (v *view) faceStyle(face uint8) text.Style {
 	s := v.style
-	if face&faceBold != 0 {
+	if face == 0 || int(face) >= len(v.faceTable) {
+		return s
+	}
+	tf := v.faceTable[face]
+	if tf.font != "" {
+		s.Family = tf.font
+	}
+	if tf.sizeScale > 0 {
+		s.Size = v.style.Size * tf.sizeScale
+	}
+	if tf.bold {
 		s.Weight = v.boldWeight()
 	}
-	if face&faceItalic != 0 {
+	if tf.italic {
 		s.Italic = true
 	}
 	return s
@@ -393,7 +479,7 @@ func isASCII(s string) bool {
 
 // setStyle sets the font and the line height, and the scale of the
 // display, which line heights snap to.
-func (v *view) setStyle(f ui.Font, lineHeight, scale float32, tabSize int) {
+func (v *view) setStyle(f Font, lineHeight, scale float32, tabSize int) {
 	if f.Family == "" {
 		f.Family = "monospace"
 	}
@@ -415,11 +501,10 @@ func (v *view) setStyle(f ui.Font, lineHeight, scale float32, tabSize int) {
 	if v.style == style && v.lineHeight == lh && v.tabSize == tabSize && v.scale == scale && v.textGen == gen {
 		return
 	}
-	fontChanged := v.style != style || v.scale != scale || v.textGen != gen
 	if v.textGen != gen {
 		v.textGen = gen
 		v.widths.other = nil
-		v.faceWidths = [4]charWidths{}
+		clear(v.faceWidths)
 		v.shaped.prev, v.shaped.cur = nil, nil
 	}
 	v.font, v.style, v.lineHeight, v.tabSize, v.scale = f, style, lh, tabSize, scale
@@ -429,9 +514,9 @@ func (v *view) setStyle(f ui.Font, lineHeight, scale float32, tabSize int) {
 	v.ascent, v.descent = a, d
 	v.widths.reset(style, sys)
 	v.charWidth = v.widths.of('0')
-	if fontChanged {
-		v.maxLine = 0
-	}
+	// Another font, tab size or line height, which replacements' elements
+	// are as wide as, makes lines of other widths.
+	v.measured.reset()
 	v.lines.m = nil
 	v.stylesDirty = true
 	if v.wrap {
@@ -441,23 +526,50 @@ func (v *view) setStyle(f ui.Font, lineHeight, scale float32, tabSize int) {
 }
 
 // setTheme sets the theme, laying out lines anew when the faces of
-// tokens change.
+// tokens change. Decoration-only changes (Color, Underline, Strikethrough)
+// keep existing shaped layouts.
 func (v *view) setTheme(ct *Theme) {
 	v.theme = ct
 	var faces [tokenKinds]uint8
+	var tableBuf [tokenKinds + 1]tokenFace
+	n := 1 // index 0 is always the regular face
 	styled := false
+	hasDecor := false
 	for k, ts := range ct.Tokens {
-		if ts.Bold {
-			faces[k] |= faceBold
+		if ts.Underline || ts.Strikethrough {
+			hasDecor = true
 		}
-		if ts.Italic {
-			faces[k] |= faceItalic
+		tf := normalizeTokenFace(ts)
+		if tf == (tokenFace{}) {
+			continue
 		}
-		styled = styled || faces[k] != 0
+		styled = true
+		idx := uint8(0)
+		for i := 1; i < n; i++ {
+			if tableBuf[i] == tf {
+				idx = uint8(i)
+				break
+			}
+		}
+		if idx == 0 {
+			idx = uint8(n)
+			tableBuf[n] = tf
+			n++
+		}
+		faces[k] = idx
 	}
-	if faces != v.faces {
-		v.faces, v.styled = faces, styled
+	v.hasDecorations = hasDecor
+	if faces != v.faces || !slices.Equal(tableBuf[:n], v.faceTable) {
+		v.faces = faces
+		v.faceTable = slices.Clone(tableBuf[:n])
+		v.styled = styled
+		v.faceWidths = nil
 		v.lines.m = nil
+		v.measured.reset()
+		if v.wrap {
+			v.heights.wraps.reset(v.text.LineCount(), true)
+			v.wrapAt = 0
+		}
 	}
 }
 
@@ -468,11 +580,28 @@ func (v *view) setWrap(on bool, width float32) {
 		return
 	}
 	v.wrap, v.wrapWidth = on, width
+	v.rewrap()
+}
+
+// setWrapIndent sets where the rows after a wrapped line's first start.
+func (v *view) setWrapIndent(m WrapIndent) {
+	if m == v.wrapIndentMode {
+		return
+	}
+	v.wrapIndentMode = m
+	if v.wrap {
+		v.rewrap()
+	}
+}
+
+// rewrap measures the rows of the lines again.
+func (v *view) rewrap() {
 	v.stylesDirty = true
-	v.heights.wraps.reset(v.text.LineCount(), on)
+	v.heights.wraps.reset(v.text.LineCount(), v.wrap)
 	v.heights.dirty = true
 	v.wrapAt = 0
 	v.lines.m = nil
+	v.measured.reset()
 }
 
 // setBuffer shows another buffer.
@@ -483,8 +612,9 @@ func (v *view) setBuffer(b *Buffer) {
 	v.buf = b
 	v.text, v.version = b.snapshot()
 	v.hl = nil
+	v.depths, v.indents = bracketDepths{}, lineIndents{}
 	v.lines.m = nil
-	v.maxLine = 0
+	v.measured.reset()
 	v.heights.setLines(v.text.LineCount())
 	v.heights.wraps.reset(v.text.LineCount(), v.wrap)
 	v.wrapAt = 0
@@ -505,7 +635,10 @@ func (v *view) sync(moved func(cs []change)) bool {
 	}
 	old := v.text
 	v.text, v.version = text, version
-	v.lines.m = nil
+	if !ok || len(v.inlays) > 0 || len(v.repls) > 0 || len(v.blocks) > 0 || len(v.lineStyles) > 0 {
+		// What moves with the text in the lines laid out: lay them out anew.
+		v.lines.m = nil
+	}
 	// The highlighter hears of the edits before a line of the text is
 	// laid out, as moving the caret into view does between frames.
 	v.followHighlighter()
@@ -513,13 +646,20 @@ func (v *view) sync(moved func(cs []change)) bool {
 		// Too far behind the buffer's log to follow its edits: the
 		// changes of the lines between the text it had and the text.
 		cs := changesBetween(old, text)
+		v.depths, v.indents = bracketDepths{}, lineIndents{}
 		v.heights.setLines(text.LineCount())
 		v.heights.wraps.reset(text.LineCount(), v.wrap)
 		v.wrapAt = 0
+		for _, c := range cs {
+			v.measured.splice(c.newLine, c.oldEndLine-c.oldLine+1, c.newEndLine-c.newLine+1)
+		}
+		v.measured.trim(text.LineCount())
 		for i := range v.inlays {
 			v.inlays[i].at = mapOffset(v.inlays[i].at, cs, biasRight)
 		}
 		v.moveRepls(cs)
+		v.moveBlocks(cs)
+		v.settleBlocks()
 		v.moveLineStyles(cs)
 		v.settleLineStyles()
 		if moved != nil {
@@ -531,21 +671,89 @@ func (v *view) sync(moved func(cs []change)) bool {
 		for _, c := range cs {
 			// Lines from the change's first are measured anew.
 			v.heights.wraps.splice(c.newLine, c.oldEndLine-c.oldLine+1, c.newEndLine-c.newLine+1)
+			v.measured.splice(c.newLine, c.oldEndLine-c.oldLine+1, c.newEndLine-c.newLine+1)
 			v.wrapAt = min(v.wrapAt, c.newLine)
+			v.depths.invalidate(c.newLine)
+			v.indents.invalidate(c.newLine)
 		}
 		for i := range v.inlays {
 			v.inlays[i].at = mapOffset(v.inlays[i].at, cs, biasRight)
 		}
 		v.moveRepls(cs)
+		v.moveBlocks(cs)
 		v.moveLineStyles(cs)
+		v.moveLines(cs)
 		if moved != nil {
 			moved(cs)
 		}
 	}
+	v.settleLines()
+	v.settleBlocks()
 	v.settleLineStyles()
+	v.measured.trim(text.LineCount())
 	v.heights.setLines(text.LineCount())
 	v.heights.dirty = true
 	return true
+}
+
+// moveLines follows the changes of a version with the lines laid out:
+// those the changes touch go, and those after them move, keeping their
+// layouts, which an edit of a line does not change. Their tokens may: the
+// lines from the first changed on ask the highlighter again
+// (lineLayout.exact).
+func (v *view) moveLines(cs []change) {
+	if len(v.lines.m) == 0 || len(cs) == 0 {
+		return
+	}
+	moved := make(map[int]*lineLayout, len(v.lines.m))
+	first := cs[0].newLine
+	for n, l := range v.lines.m {
+		to, keep := n, true
+		delta := 0
+		for _, c := range cs {
+			if n < c.oldLine {
+				break
+			}
+			if n <= c.oldEndLine {
+				if n == c.oldEndLine && c.keepsEndLine {
+					to = c.newEndLine
+				} else {
+					keep = false
+				}
+				delta = 0
+				break
+			}
+			delta = c.newEndLine - c.oldEndLine
+			to = n + delta
+		}
+		if !keep {
+			continue
+		}
+		l.n = to
+		if to >= first {
+			l.exact = false
+		}
+		moved[to] = l
+	}
+	v.lines.m = moved
+}
+
+// settleLines puts the lines laid out that edits moved where they now
+// start, and drops any whose text is no longer theirs.
+func (v *view) settleLines() {
+	n := v.text.LineCount()
+	for k, l := range v.lines.m {
+		if k >= n {
+			delete(v.lines.m, k)
+			continue
+		}
+		start, end := v.text.LineStart(k), v.text.LineEnd(k)
+		if end-start != len(l.text) {
+			delete(v.lines.m, k)
+			continue
+		}
+		l.start = start
+	}
 }
 
 // advanceSyntax has the buffer's highlighter work toward the tokens of
@@ -571,6 +779,11 @@ func (v *view) followHighlighter() Highlighter {
 		v.hl = hl
 		v.lines.m = nil
 		v.hlGen++
+		v.depths, v.indents = bracketDepths{}, lineIndents{}
+		if v.styled {
+			// Its tokens may show in other faces, of other widths.
+			v.measured.reset()
+		}
 	}
 	return hl
 }
@@ -586,7 +799,7 @@ func (v *view) line(n int) *lineLayout {
 			v.approx, child.approx = true, false
 		}
 		v.heights.wraps.set(n, len(l.rows))
-		v.maxLine = max(v.maxLine, l.width)
+		v.measured.set(n, l.width)
 		return l
 	}
 	if v.lines.m == nil {
@@ -602,12 +815,14 @@ func (v *view) line(n int) *lineLayout {
 				v.faceScratch = v.facesOf(l, v.faceScratch[:0])
 				if !slices.Equal(v.faceScratch, l.faces) {
 					delete(v.lines.m, n)
+					v.measured.forget(n, n)
 					return v.line(n)
 				}
 			}
 		}
 		return l
 	}
+	v.laidOut++
 	l := &lineLayout{n: n, used: v.lines.frame, owner: v, rowHeight: v.lineHeight, ascent: v.ascent, descent: v.descent}
 	l.start = v.text.LineStart(n)
 	l.text = v.text.Slice(l.start, v.text.LineEnd(n))
@@ -626,10 +841,83 @@ func (v *view) line(n int) *lineLayout {
 	}
 	v.layoutRows(l)
 	v.lines.m[n] = l
-	if l.width > v.maxLine {
-		v.maxLine = l.width
-	}
+	v.measured.set(n, l.width)
 	return l
+}
+
+// lineWidths keeps the widths of the widest lines laid out, by line, which
+// the content scrolls sideways through: an edit forgets those of the lines
+// it changes and moves the others, so that a line out of view keeps its
+// width while its text and what shows in it are the same, and laying out
+// the lines in view after an edit tells how wide the content is. It keeps
+// only the widest few, so that following an edit costs as much in a long
+// text as in a short one: a narrower line is known again as it is laid
+// out (#2043).
+type lineWidths struct {
+	e []lineWidth // at most maxLineWidths, in no order
+}
+
+type lineWidth struct {
+	line  int
+	width float32
+}
+
+// maxLineWidths is how many lines lineWidths keeps the widths of.
+const maxLineWidths = 64
+
+// set notes that line is w wide. A line laid out again is as wide as it
+// was until forgotten, as a piece of it shaped as it showed may have made
+// it wider.
+func (lw *lineWidths) set(line int, w float32) {
+	least := -1
+	for i := range lw.e {
+		if e := &lw.e[i]; e.line == line {
+			e.width = max(e.width, w)
+			return
+		}
+		if least < 0 || lw.e[i].width < lw.e[least].width {
+			least = i
+		}
+	}
+	switch {
+	case w <= 0:
+	case len(lw.e) < maxLineWidths:
+		lw.e = append(lw.e, lineWidth{line, w})
+	case w > lw.e[least].width:
+		lw.e[least] = lineWidth{line, w}
+	}
+}
+
+// forget forgets the widths of the lines from to to, inclusive, as what
+// shows in them changed.
+func (lw *lineWidths) forget(from, to int) {
+	lw.e = slices.DeleteFunc(lw.e, func(e lineWidth) bool { return e.line >= from && e.line <= to })
+}
+
+// splice follows a change of lines, as wrapRows.splice: the lines from at
+// to at+removed replaced by added ones, not measured.
+func (lw *lineWidths) splice(at, removed, added int) {
+	lw.forget(at, at+removed-1)
+	for i := range lw.e {
+		if lw.e[i].line >= at+removed {
+			lw.e[i].line += added - removed
+		}
+	}
+}
+
+// trim forgets the lines from n on, past the end of a text of n lines.
+func (lw *lineWidths) trim(n int) { lw.forget(n, math.MaxInt) }
+
+// reset forgets the widths of all lines, as they all change.
+func (lw *lineWidths) reset() { lw.e = lw.e[:0] }
+
+// widest returns the width of the widest line known.
+func (lw *lineWidths) widest() float32 {
+	w := float32(0)
+	for _, e := range lw.e {
+		w = max(w, e.width)
+	}
+	return w
 }
 
 // endFrame forgets the lines and layouts no recent frame used.
@@ -765,9 +1053,22 @@ func (v *view) spansIn(s string, faces []faceRun, a, b int) string {
 			continue
 		}
 		runes += utf8.RuneCountInString(s[from:to])
-		sp := text.Span{End: runes, Italic: r.face&faceItalic != 0}
-		if r.face&faceBold != 0 {
-			sp.Weight = v.boldWeight()
+		sp := text.Span{End: runes}
+		if r.face != 0 && int(r.face) < len(v.faceTable) {
+			tf := v.faceTable[r.face]
+			sp.Italic = tf.italic
+			if tf.bold {
+				sp.Weight = v.boldWeight()
+			}
+			if tf.font != "" {
+				sp.Family = tf.font
+			}
+			if tf.sizeScale > 0 {
+				sp.Size = v.style.Size * tf.sizeScale
+			}
+			if tf.baselineShift != 0 {
+				sp.BaselineShift = tf.baselineShift
+			}
 		}
 		if r.obj > 0 {
 			// Standing on the baseline as the font does, so that the row's
@@ -1110,8 +1411,18 @@ func (v *view) piece(l *lineLayout, p *rowPiece) *text.Layout {
 	if l.owner != nil && l.owner != v {
 		return l.owner.piece(l, p)
 	}
-	if p.l == nil {
+	if p.l != nil {
+		v.shaped.keep(p.l)
+	} else {
 		p.l = v.shaped.getSpans(l.disp[p.from:p.to], v.spansOf(l, p.from, p.to), v.style)
+		// The text engine may set a piece's characters farther apart than
+		// their advances, which placed the pieces, add up to, as Core Text
+		// does between Han and Latin letters: an unwrapped line is as wide
+		// as its last piece ends, where a caret at its end shows.
+		if w := p.x + p.l.Width; !v.wrap && p.to == len(l.disp) && w > l.width {
+			l.width = w
+			v.measured.set(l.n, w)
+		}
 	}
 	return p.l
 }
@@ -1254,10 +1565,17 @@ func lastBreak(s string, start, end int) int {
 }
 
 // wrapIndent is how far rows after the first are indented: as far as the
-// line, but no more than half the wrap width.
+// line, none or a level more (WrapIndent), but no more than half the wrap
+// width.
 func (v *view) wrapIndent(s string) float32 {
+	if v.wrapIndentMode == WrapIndentNone {
+		return 0
+	}
 	n := len(s) - len(strings.TrimLeft(s, " "))
 	w := v.widths.width(s[:n])
+	if v.wrapIndentMode == WrapIndentDeeper {
+		w += float32(v.tabSize) * v.widths.width(" ")
+	}
 	return min(w, v.wrapWidth/2)
 }
 
@@ -1482,7 +1800,7 @@ func byteOfRune(s string, i int) int {
 // displayed text.
 type runColors struct {
 	ends   []int // displayed bytes each run ends at
-	colors []ui.Color
+	colors []style.Color
 }
 
 // colorsOf makes the colors of l's tokens, by displayed bytes, with
@@ -1493,6 +1811,13 @@ func (v *view) colorsOf(l *lineLayout, out *runColors) {
 	for _, t := range l.toks {
 		out.ends = append(out.ends, l.toDisp(t.End, false))
 		out.colors = append(out.colors, v.theme.TokenColor(t.Kind))
+	}
+	lineEnd := l.start + len(l.text)
+	for _, token := range v.semantic.between(l.start, lineEnd) {
+		start, end := max(token.Start, l.start), min(token.End, lineEnd)
+		if start < end {
+			out.overlay(l.toDisp(start-l.start, false), l.toDisp(end-l.start, false), v.theme.TokenColor(token.Kind))
+		}
 	}
 	for i, sg := range l.segs {
 		switch sg.kind {
@@ -1511,13 +1836,13 @@ func (v *view) colorsOf(l *lineLayout, out *runColors) {
 }
 
 // overlay colors displayed bytes a to b c.
-func (cc *runColors) overlay(a, b int, c ui.Color) {
+func (cc *runColors) overlay(a, b int, c style.Color) {
 	if a >= b {
 		return
 	}
 	var ends []int
-	var colors []ui.Color
-	add := func(e int, c ui.Color) {
+	var colors []style.Color
+	add := func(e int, c style.Color) {
 		if n := len(ends); n > 0 && ends[n-1] >= e {
 			return
 		}
@@ -1541,14 +1866,14 @@ func (cc *runColors) overlay(a, b int, c ui.Color) {
 	}
 	if prev < b {
 		if prev < a {
-			add(a, ui.Color{})
+			add(a, style.Color{})
 		}
 		add(b, c)
 	}
 	cc.ends, cc.colors = ends, colors
 }
 
-func (cc *runColors) at(d int, def ui.Color) ui.Color {
+func (cc *runColors) at(d int, def style.Color) style.Color {
 	i := sort.SearchInts(cc.ends, d+1)
 	if i < len(cc.colors) && cc.colors[i].A > 0 {
 		return cc.colors[i]
@@ -1558,8 +1883,7 @@ func (cc *runColors) at(d int, def ui.Color) ui.Color {
 
 // paintRow paints the glyphs of row r of l, its start at x and its top at
 // y, colored by cc, or by override when given.
-func (v *view) paintRow(p *ui.Painter, l *lineLayout, r *rowLayout, x, y float32, cc *runColors, override func(d int, c ui.Color) ui.Color) {
-	clip := p.Visible()
+func (v *view) paintRow(p *ui.Painter, l *lineLayout, r *rowLayout, x, y, minX, maxX float32, cc *runColors, override func(d int, c style.Color) style.Color) {
 	// A styled line's rows have its style's metrics; rows made to paint
 	// alone, as the gutter's numbers, the view's.
 	rowHeight, ascent, descent := l.rowHeight, l.ascent, l.descent
@@ -1571,7 +1895,7 @@ func (v *view) paintRow(p *ui.Painter, l *lineLayout, r *rowLayout, x, y float32
 	for pi := range r.pieces {
 		pc := &r.pieces[pi]
 		px := x + r.indent + pc.x
-		if px+pc.width < clip.X-64 || px > clip.X+clip.W+64 {
+		if px+pc.width < minX-64 || px > maxX+64 {
 			continue
 		}
 		lay := v.piece(l, pc)
@@ -1579,7 +1903,10 @@ func (v *view) paintRow(p *ui.Painter, l *lineLayout, r *rowLayout, x, y float32
 		if !pc.ascii {
 			bytesOf = runeBytes(l.disp[pc.from:pc.to])
 		}
-		p.TextLine(lay, px, baseline, func(cluster int) ui.Color {
+		if len(lay.Lines) == 0 {
+			continue
+		}
+		p.TextColored(lay, px, baseline-lay.Lines[0].Baseline, def, func(cluster int) (style.Color, bool) {
 			d := pc.from + cluster
 			if bytesOf != nil && cluster < len(bytesOf) {
 				d = pc.from + bytesOf[cluster]
@@ -1588,7 +1915,7 @@ func (v *view) paintRow(p *ui.Painter, l *lineLayout, r *rowLayout, x, y float32
 			if override != nil {
 				c = override(d, c)
 			}
-			return c
+			return c, true
 		})
 	}
 }
@@ -1659,7 +1986,7 @@ func mergeRects(rs []ui.Rect) []ui.Rect {
 }
 
 // styleOf returns the text system's style of a font.
-func styleOf(f ui.Font) text.Style {
+func styleOf(f Font) text.Style {
 	return text.Style{Family: f.Family, Size: f.Size, Weight: f.Weight, Italic: f.Italic, Features: f.Features}
 }
 

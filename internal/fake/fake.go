@@ -37,18 +37,26 @@ type Backend struct {
 	IgnoresQuit bool
 	Quits       int
 
-	mu               sync.Mutex
-	noSession        bool // SetNoSessionState
-	windows          []*Window
-	trayIDs          []string
-	trayMonospaced   int
-	trays            []*tray
+	mu             sync.Mutex
+	noSession      bool // SetNoSessionState
+	windows        []*Window
+	trayIDs        []string
+	trayMonospaced int
+	trays          []*tray
+	// trayOrder is every icon ever made, in order, which TrayStates,
+	// ClickTray and RightClickTray count in: Destroy takes an icon out of
+	// trays, not out of here.
+	trayOrder []*tray
+	// TrayImageError injects a failure to give an icon its image, as a
+	// system out of room for it.
+	TrayImageError   error
 	trayDark         bool
 	appMenu          *platform.Menu
 	popups           []Popup
 	updates          []*platform.MenuItem
 	hotkeys          map[int]string
 	hotkeyNames      map[int]string
+	hotkeyIDs        map[int]string
 	clipboard        transfer.Data
 	clipboardRelease func()
 	// ClipboardConcealed is whether the last write marked its content
@@ -152,6 +160,12 @@ type Backend struct {
 	OnOpenDialog func(opts *platform.OpenDialogOptions) []string
 	OnSaveDialog func(opts *platform.SaveDialogOptions) string
 	OnMessageBox func(opts *platform.MessageBoxOptions) platform.MessageBoxResult
+	// DialogParent is the window the dialog is attached to, nil for none,
+	// while OnOpenDialog, OnSaveDialog or OnMessageBox runs. Main
+	// thread only.
+	DialogParent platform.Window
+	// NotificationSenders is what NotificationSendersSupported reports.
+	NotificationSenders bool
 	// NotificationError, when set, is what showing a notification fails
 	// with.
 	NotificationError error
@@ -170,9 +184,12 @@ type Backend struct {
 	// StartButtons and EndButtons are the desktop's window buttons that
 	// WindowButtons reports, as Linux's button layout gives them.
 	StartButtons, EndButtons []string
-	// notifications are the notifications shown and not yet removed, by
-	// id.
-	notifications map[string]*platform.Notification
+	// notifications are the notifications shown and not yet removed, in
+	// the order they were shown, the last one with an ID replacing the
+	// one before.
+	notifications []*platform.Notification
+	// badge is the text SetBadge showed last.
+	badge string
 	// secretError, when set, is what every Secrets call fails with.
 	secretError error
 	// secrets holds the stored secrets by service and account.
@@ -231,6 +248,12 @@ func (b *Backend) Quit() {
 	}
 }
 
+// ClaimMainThread makes the calling goroutine the main thread before Init
+// does, as a real backend knows its main thread from the start: until
+// then every goroutine passes for it, and a call made off it before Run
+// can't be told from one made on it.
+func (b *Backend) ClaimMainThread() { b.mainID = goroutineID() }
+
 func (b *Backend) IsMainThread() bool { return b.mainID == 0 || goroutineID() == b.mainID }
 
 func (b *Backend) Signal() {
@@ -284,7 +307,7 @@ func (b *Backend) Windows() []*Window {
 }
 
 func (b *Backend) NewWindow(o *platform.WindowOptions, h platform.WindowHandler) (platform.Window, error) {
-	w := &Window{b: b, H: h, Opts: o, title: o.Title, zoom: o.Zoom, bounds: platform.Rect{X: o.X, Y: o.Y, Width: o.Width, Height: o.Height}, maximized: o.Maximized, full: o.FullScreen}
+	w := &Window{b: b, H: h, Opts: o, title: o.Title, zoom: o.Zoom, bounds: platform.Rect{X: o.X, Y: o.Y, Width: o.Width, Height: o.Height}, maximized: o.Maximized, full: o.FullScreen, opacity: o.Opacity, alwaysOnTop: o.AlwaysOnTop}
 	if o.Surface {
 		w.surface = &Surface{w: w, Scale: 1}
 	}
@@ -353,24 +376,32 @@ func (b *Backend) SetApplicationMenu(m *platform.Menu) {
 	b.mu.Unlock()
 }
 
-// PopupMenu notes the context menu shown, which Popups returns.
-func (b *Backend) PopupMenu(m *platform.Menu, _ platform.Window, pos *platform.Point) {
+// PopupMenu notes the context menu shown, which WindowPopups returns.
+func (b *Backend) PopupMenu(m *platform.Menu, w platform.Window, pos *platform.Point) {
 	b.mu.Lock()
-	b.popups = append(b.popups, Popup{Menu: m, Pos: pos})
+	b.popups = append(b.popups, Popup{Menu: m, Window: w, Pos: pos})
 	b.mu.Unlock()
 }
 
-// Popup is a context menu shown at Pos.
+// Popup is a context menu shown over Window (nil for none) at Pos.
 type Popup struct {
-	Menu *platform.Menu
-	Pos  *platform.Point
+	Menu   *platform.Menu
+	Window platform.Window
+	Pos    *platform.Point
 }
 
-// Popups returns the context menus shown, in order.
-func (b *Backend) Popups() []Popup {
+// WindowPopups returns the context menus shown over w, in order. The
+// backend outlives tests, so each reads the menus of its own windows.
+func (b *Backend) WindowPopups(w platform.Window) []Popup {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return slices.Clone(b.popups)
+	var out []Popup
+	for _, p := range b.popups {
+		if p.Window == w {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func (b *Backend) UpdateMenuItem(it *platform.MenuItem) {
@@ -400,9 +431,10 @@ func (b *Backend) Applications() ([]platform.Application, error) {
 }
 
 func (b *Backend) NewTray(_ string, h platform.TrayHandler) (platform.Tray, error) {
-	t := &tray{b: b, h: h}
+	t := &tray{b: b, h: h, visible: true}
 	b.mu.Lock()
 	b.trays = append(b.trays, t)
+	b.trayOrder = append(b.trayOrder, t)
 	b.mu.Unlock()
 	return t, nil
 }
@@ -437,13 +469,17 @@ func (b *Backend) MonospacedTrayTitles() int {
 	return b.trayMonospaced
 }
 
-func (b *Backend) RegisterHotkey(id int, acc, description string) error {
+func (b *Backend) RegisterHotkey(id int, acc string, o platform.HotkeyOptions) error {
 	b.mu.Lock()
 	b.hotkeys[id] = acc
 	if b.hotkeyNames == nil {
 		b.hotkeyNames = map[int]string{}
 	}
-	b.hotkeyNames[id] = description
+	b.hotkeyNames[id] = o.Description
+	if b.hotkeyIDs == nil {
+		b.hotkeyIDs = map[int]string{}
+	}
+	b.hotkeyIDs[id] = o.Name
 	b.mu.Unlock()
 	return nil
 }
@@ -475,6 +511,15 @@ func (b *Backend) HotkeyDescription(acc string) string {
 	return b.hotkeyNames[id]
 }
 
+// HotkeyID returns the id a global shortcut was given
+// (GlobalShortcutOptions.ID), "" for none.
+func (b *Backend) HotkeyID(acc string) string {
+	id := b.hotkey(acc)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.hotkeyIDs[id]
+}
+
 // BindHotkey simulates a desktop that binds global shortcuts for apps
 // telling the keys it has for one, "" for none.
 func (b *Backend) BindHotkey(acc, keys string) {
@@ -492,7 +537,8 @@ func (b *Backend) PressHotkey(acc string) {
 
 // Notifications are recorded rather than shown, so that a test can see
 // what the app asked for and report a click as a platform does.
-func (b *Backend) NotificationsSupported() bool { return true }
+func (b *Backend) NotificationsSupported() bool       { return true }
+func (b *Backend) NotificationSendersSupported() bool { return b.NotificationSenders }
 
 // WebViewAvailable reports whether the fake system webview is there:
 // windows showing web pages work, unless NoWebView says otherwise.
@@ -509,12 +555,9 @@ func (b *Backend) ShowNotification(n *platform.Notification, done func(error)) {
 		done(err)
 		return
 	}
-	if b.notifications == nil {
-		b.notifications = map[string]*platform.Notification{}
-	}
 	// A copy, as a real backend keeps its own.
 	c := *n
-	b.notifications[n.ID] = &c
+	b.notifications = append(b.removeNotification(n.ID), &c)
 	b.mu.Unlock()
 	done(nil)
 }
@@ -522,13 +565,19 @@ func (b *Backend) ShowNotification(n *platform.Notification, done func(error)) {
 func (b *Backend) RemoveNotification(id string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	delete(b.notifications, id)
+	b.notifications = b.removeNotification(id)
+}
+
+// removeNotification returns the notifications without the one with id.
+// b.mu is held.
+func (b *Backend) removeNotification(id string) []*platform.Notification {
+	return slices.DeleteFunc(b.notifications, func(n *platform.Notification) bool { return n.ID == id })
 }
 
 func (b *Backend) RemoveAllNotifications() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	clear(b.notifications)
+	b.notifications = nil
 }
 
 // Delivered adds a notification the platform still shows from an earlier
@@ -537,22 +586,22 @@ func (b *Backend) Delivered(n *platform.Notification) {
 	b.ShowNotification(n, func(error) {})
 }
 
-// Notifications returns the notifications shown and not yet removed.
+// Notifications returns the notifications shown and not yet removed, in
+// the order they were shown.
 func (b *Backend) Notifications() []*platform.Notification {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	out := make([]*platform.Notification, 0, len(b.notifications))
-	for _, n := range b.notifications {
-		out = append(out, n)
-	}
-	return out
+	return slices.Clone(b.notifications)
 }
 
 // Notification returns the notification with an id, or nil.
 func (b *Backend) Notification(id string) *platform.Notification {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.notifications[id]
+	if i := slices.IndexFunc(b.notifications, func(n *platform.Notification) bool { return n.ID == id }); i >= 0 {
+		return b.notifications[i]
+	}
+	return nil
 }
 
 // ClickNotification reports a click on a notification, as the platform
@@ -577,16 +626,23 @@ type Window struct {
 	visible   bool
 	focused   bool
 	radius    float64 // SetCornerRadius
+	opacity   float64 // WindowOptions.Opacity, then SetOpacity
 	minimized bool
 	maximized bool
 	full      bool
-	zoom      float64
-	closed    bool
-	devtools  bool
-	pid       int  // SetProcessID
-	gpuPID    int  // SetGPUProcessID
-	audible   bool // SetAudible
-	muted     bool // SetAudioMuted
+	// alwaysOnTop is what SetAlwaysOnTop set last, and centers counts the
+	// calls of Center.
+	alwaysOnTop bool
+	centers     int
+	zoom        float64
+	closed      bool
+	devtools    bool
+	pid         int                   // SetProcessID
+	gpuPID      int                   // SetGPUProcessID
+	audible     bool                  // SetAudible
+	muted       bool                  // SetAudioMuted
+	memory      platform.MemoryTarget // SetMemoryTarget
+	suspended   bool                  // Suspend, until Resume or Show
 	// capture is the page's capture of each kind (SetCapture).
 	capture [platform.CaptureDisplay + 1]platform.CaptureState
 	pip     bool // TogglePictureInPicture
@@ -611,6 +667,7 @@ type Window struct {
 	Progress        string
 	ProgressValue   float64
 	Flashing        bool
+	AspectRatio     float64
 	SkipsTaskbar    bool
 	OnAllWorkspaces bool
 	AutoHidesMenu   bool
@@ -628,11 +685,19 @@ type Window struct {
 	// InputRegion is what SetInputRegion set last: nil for all of the
 	// window.
 	InputRegion []platform.Rect
+	// ThumbBar is what SetThumbBar set last.
+	ThumbBar []platform.ThumbButton
+	// DownloadControls records the ControlDownload calls, as
+	// "pause <url> <path>", "resume …", "cancel …" and "watch …".
+	DownloadControls []string
 	// AsyncFunction answers CallAsyncFunction.
 	AsyncFunction func(body string) (string, error)
 	// AsyncCallback, when set, receives CallAsyncFunction calls to answer
 	// through reply whenever it wants, on the main thread.
 	AsyncCallback func(body string, reply func(string, error))
+	// CaptureCallback, when set, receives CapturePage calls to answer
+	// through reply whenever it wants, on the main thread.
+	CaptureCallback func(reply func([]byte, error))
 	// OnEval, when set, receives the scripts passed to Eval instead of
 	// recording them.
 	OnEval func(js string)
@@ -679,6 +744,7 @@ func (w *Window) SetProgressBar(state string, value float64) {
 	w.mu.Unlock()
 }
 func (w *Window) FlashFrame(v bool)                { w.mu.Lock(); w.Flashing = v; w.mu.Unlock() }
+func (w *Window) SetAspectRatio(v float64)         { w.mu.Lock(); w.AspectRatio = v; w.mu.Unlock() }
 func (w *Window) SetSkipTaskbar(v bool)            { w.mu.Lock(); w.SkipsTaskbar = v; w.mu.Unlock() }
 func (w *Window) SetVisibleOnAllWorkspaces(v bool) { w.mu.Lock(); w.OnAllWorkspaces = v; w.mu.Unlock() }
 func (w *Window) SetAutoHideMenu(v bool)           { w.mu.Lock(); w.AutoHidesMenu = v; w.mu.Unlock() }
@@ -760,16 +826,31 @@ func (w *Window) SetMaximizable(bool)              {}
 func (w *Window) IsMaximizable() bool              { return w.Opts.Maximizable }
 func (w *Window) SetClosable(bool)                 {}
 func (w *Window) IsClosable() bool                 { return w.Opts.Closable }
-func (w *Window) SetAlwaysOnTop(bool)              {}
-func (w *Window) IsAlwaysOnTop() bool              { return w.Opts.AlwaysOnTop }
+func (w *Window) SetAlwaysOnTop(v bool)            { w.mu.Lock(); w.alwaysOnTop = v; w.mu.Unlock() }
+func (w *Window) IsAlwaysOnTop() bool              { w.mu.Lock(); defer w.mu.Unlock(); return w.alwaysOnTop }
+func (w *Window) focusable() bool {
+	if w.Opts == nil {
+		return true
+	}
+	if w.Opts.Flyout != nil {
+		return w.Opts.Flyout.Focusable
+	}
+	return w.Opts.Focusable
+}
 func (w *Window) Show() {
 	w.mu.Lock()
 	w.visible = true
-	w.focused = w.focused || w.Opts.Flyout == nil || w.Opts.Flyout.Focusable
+	w.suspended = false // a page wakes as it shows
+	w.focused = w.focused || w.focusable()
 	w.mu.Unlock()
 	w.framesOnShow()
 }
-func (w *Window) ShowInactive() { w.mu.Lock(); w.visible = true; w.mu.Unlock(); w.framesOnShow() }
+func (w *Window) ShowInactive() {
+	w.mu.Lock()
+	w.visible, w.suspended = true, false
+	w.mu.Unlock()
+	w.framesOnShow()
+}
 
 // framesOnShow draws the frame the content asked for with FramesOnShow.
 func (w *Window) framesOnShow() {
@@ -780,9 +861,29 @@ func (w *Window) framesOnShow() {
 
 func (w *Window) Hide()           { w.mu.Lock(); w.visible = false; w.mu.Unlock() }
 func (w *Window) IsVisible() bool { w.mu.Lock(); defer w.mu.Unlock(); return w.visible }
-func (w *Window) Focus()          { w.H.Focused() }
-func (w *Window) Blur()           { w.H.Blurred() }
-func (w *Window) IsFocused() bool { w.mu.Lock(); defer w.mu.Unlock(); return w.focused }
+func (w *Window) Focus() {
+	if !w.focusable() {
+		return
+	}
+	w.mu.Lock()
+	w.focused = true
+	w.mu.Unlock()
+	w.H.Focused()
+}
+func (w *Window) Blur() {
+	w.mu.Lock()
+	w.focused = false
+	w.mu.Unlock()
+	w.H.Blurred()
+}
+func (w *Window) IsFocused() bool {
+	if !w.focusable() {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.focused
+}
 
 // CornerRadius is the frameless window's WindowOptions.CornerRadius, as
 // macOS rounds it, or SetCornerRadius's.
@@ -801,17 +902,20 @@ func (w *Window) CornerRadius() float64 {
 // SetCornerRadius makes CornerRadius r, as a system that rounds the window.
 func (w *Window) SetCornerRadius(r float64) { w.mu.Lock(); w.radius = r; w.mu.Unlock() }
 
-func (w *Window) Minimize()                       { w.mu.Lock(); w.minimized = true; w.mu.Unlock(); w.H.Minimized() }
-func (w *Window) IsMinimized() bool               { w.mu.Lock(); defer w.mu.Unlock(); return w.minimized }
-func (w *Window) Maximize()                       { w.mu.Lock(); w.maximized = true; w.mu.Unlock(); w.H.Maximized() }
-func (w *Window) Unmaximize()                     { w.mu.Lock(); w.maximized = false; w.mu.Unlock(); w.H.Unmaximized() }
-func (w *Window) IsMaximized() bool               { w.mu.Lock(); defer w.mu.Unlock(); return w.maximized }
-func (w *Window) Restore()                        { w.mu.Lock(); w.minimized = false; w.mu.Unlock(); w.H.Restored() }
-func (w *Window) SetFullScreen(v bool)            { w.mu.Lock(); w.full = v; w.mu.Unlock() }
-func (w *Window) IsFullScreen() bool              { w.mu.Lock(); defer w.mu.Unlock(); return w.full }
-func (w *Window) Center()                         {}
-func (w *Window) SetOpacity(float64)              {}
-func (w *Window) Opacity() float64                { return 1 }
+func (w *Window) Minimize()            { w.mu.Lock(); w.minimized = true; w.mu.Unlock(); w.H.Minimized() }
+func (w *Window) IsMinimized() bool    { w.mu.Lock(); defer w.mu.Unlock(); return w.minimized }
+func (w *Window) Maximize()            { w.mu.Lock(); w.maximized = true; w.mu.Unlock(); w.H.Maximized() }
+func (w *Window) Unmaximize()          { w.mu.Lock(); w.maximized = false; w.mu.Unlock(); w.H.Unmaximized() }
+func (w *Window) IsMaximized() bool    { w.mu.Lock(); defer w.mu.Unlock(); return w.maximized }
+func (w *Window) Restore()             { w.mu.Lock(); w.minimized = false; w.mu.Unlock(); w.H.Restored() }
+func (w *Window) SetFullScreen(v bool) { w.mu.Lock(); w.full = v; w.mu.Unlock() }
+func (w *Window) IsFullScreen() bool   { w.mu.Lock(); defer w.mu.Unlock(); return w.full }
+func (w *Window) Center()              { w.mu.Lock(); w.centers++; w.mu.Unlock() }
+
+// Centers returns how many times Center was called.
+func (w *Window) Centers() int                    { w.mu.Lock(); defer w.mu.Unlock(); return w.centers }
+func (w *Window) SetOpacity(v float64)            { w.mu.Lock(); w.opacity = v; w.mu.Unlock() }
+func (w *Window) Opacity() float64                { w.mu.Lock(); defer w.mu.Unlock(); return w.opacity }
 func (w *Window) SetHasShadow(bool)               {}
 func (w *Window) HasShadow() bool                 { return true }
 func (w *Window) SetIgnoreMouseEvents(v bool)     { w.mu.Lock(); w.ignoreMouse = v; w.mu.Unlock() }
@@ -825,36 +929,91 @@ func (w *Window) SetWindowButtonsTheme(string) {}
 
 func (w *Window) SetInputRegion(r []platform.Rect) { w.mu.Lock(); w.InputRegion = r; w.mu.Unlock() }
 
+func (w *Window) SetThumbBar(buttons []platform.ThumbButton) error {
+	w.mu.Lock()
+	w.ThumbBar = append([]platform.ThumbButton(nil), buttons...)
+	w.mu.Unlock()
+	return nil
+}
+
 // ActiveAppearance reports what SetActiveAppearance set last.
-func (w *Window) ActiveAppearance() bool             { w.mu.Lock(); defer w.mu.Unlock(); return w.active }
-func (w *Window) SetMenu(m *platform.Menu)           { w.mu.Lock(); w.menu = m; w.mu.Unlock() }
-func (w *Window) StartDrag()                         {}
-func (w *Window) TitleBarDoubleClicked()             {}
-func (w *Window) LoadURL(url string)                 { w.mu.Lock(); w.url = url; w.mu.Unlock() }
-func (w *Window) LoadHTML(html, _ string)            { w.addHTML(html) }
-func (w *Window) LoadFile(path, _ string)            { w.mu.Lock(); w.url = "file://" + path; w.mu.Unlock() }
-func (w *Window) Reload(bool)                        {}
-func (w *Window) StopLoading()                       {}
-func (w *Window) GoBack()                            {}
-func (w *Window) GoForward()                         {}
-func (w *Window) CanGoBack() bool                    { return false }
-func (w *Window) CanGoForward() bool                 { return false }
-func (w *Window) URL() string                        { w.mu.Lock(); defer w.mu.Unlock(); return w.url }
-func (w *Window) IsLoading() bool                    { return false }
-func (w *Window) SetZoom(f float64)                  { w.mu.Lock(); w.zoom = f; w.mu.Unlock() }
-func (w *Window) Zoom() float64                      { w.mu.Lock(); defer w.mu.Unlock(); return w.zoom }
-func (w *Window) SetUserAgent(string)                {}
-func (w *Window) UserAgent() string                  { return "fake" }
-func (w *Window) ProcessID() int                     { w.mu.Lock(); defer w.mu.Unlock(); return w.pid }
-func (w *Window) GPUProcessID() int                  { w.mu.Lock(); defer w.mu.Unlock(); return w.gpuPID }
-func (w *Window) IsAudible() bool                    { w.mu.Lock(); defer w.mu.Unlock(); return w.audible }
-func (w *Window) SetAudioMuted(v bool)               { w.mu.Lock(); w.muted = v; w.mu.Unlock() }
-func (w *Window) IsAudioMuted() bool                 { w.mu.Lock(); defer w.mu.Unlock(); return w.muted }
-func (w *Window) OpenDevTools()                      { w.mu.Lock(); w.devtools = true; w.mu.Unlock() }
-func (w *Window) CloseDevTools()                     { w.mu.Lock(); w.devtools = false; w.mu.Unlock() }
-func (w *Window) IsDevToolsOpened() bool             { w.mu.Lock(); defer w.mu.Unlock(); return w.devtools }
-func (w *Window) CapturePage(cb func([]byte, error)) { cb([]byte("png"), nil) }
-func (w *Window) Print()                             {}
+func (w *Window) ActiveAppearance() bool   { w.mu.Lock(); defer w.mu.Unlock(); return w.active }
+func (w *Window) SetMenu(m *platform.Menu) { w.mu.Lock(); w.menu = m; w.mu.Unlock() }
+func (w *Window) StartDrag()               {}
+func (w *Window) TitleBarDoubleClicked()   {}
+func (w *Window) LoadURL(url string)       { w.mu.Lock(); w.url = url; w.mu.Unlock() }
+func (w *Window) LoadHTML(html, _ string)  { w.addHTML(html) }
+func (w *Window) LoadFile(path, _ string)  { w.mu.Lock(); w.url = "file://" + path; w.mu.Unlock() }
+func (w *Window) Reload(bool)              {}
+func (w *Window) StopLoading()             {}
+func (w *Window) GoBack()                  {}
+func (w *Window) GoForward()               {}
+func (w *Window) CanGoBack() bool          { return false }
+func (w *Window) CanGoForward() bool       { return false }
+func (w *Window) URL() string              { w.mu.Lock(); defer w.mu.Unlock(); return w.url }
+func (w *Window) IsLoading() bool          { return false }
+func (w *Window) SetZoom(f float64)        { w.mu.Lock(); w.zoom = f; w.mu.Unlock() }
+func (w *Window) Zoom() float64            { w.mu.Lock(); defer w.mu.Unlock(); return w.zoom }
+func (w *Window) SetUserAgent(string)      {}
+func (w *Window) UserAgent() string        { return "fake" }
+func (w *Window) ProcessID() int           { w.mu.Lock(); defer w.mu.Unlock(); return w.pid }
+func (w *Window) GPUProcessID() int        { w.mu.Lock(); defer w.mu.Unlock(); return w.gpuPID }
+func (w *Window) IsAudible() bool          { w.mu.Lock(); defer w.mu.Unlock(); return w.audible }
+func (w *Window) SetAudioMuted(v bool)     { w.mu.Lock(); w.muted = v; w.mu.Unlock() }
+func (w *Window) IsAudioMuted() bool       { w.mu.Lock(); defer w.mu.Unlock(); return w.muted }
+func (w *Window) OpenDevTools()            { w.mu.Lock(); w.devtools = true; w.mu.Unlock() }
+func (w *Window) CloseDevTools()           { w.mu.Lock(); w.devtools = false; w.mu.Unlock() }
+func (w *Window) IsDevToolsOpened() bool   { w.mu.Lock(); defer w.mu.Unlock(); return w.devtools }
+func (w *Window) CapturePage(cb func([]byte, error)) {
+	if w.CaptureCallback != nil {
+		w.CaptureCallback(cb)
+		return
+	}
+	cb([]byte("png"), nil)
+}
+func (w *Window) Print() {}
+
+// ControlDownload records a control of a download, as the backends'
+// download controls (platform.DownloadAction) do it; tests link it in
+// their place.
+func (w *Window) ControlDownload(url, path string, action platform.DownloadAction) error {
+	w.mu.Lock()
+	w.DownloadControls = append(w.DownloadControls, [...]string{"pause", "resume", "cancel", "watch"}[action]+" "+url+" "+path)
+	w.mu.Unlock()
+	return nil
+}
+
+// SetMemoryTarget records the target, which MemoryTarget returns.
+func (w *Window) SetMemoryTarget(t platform.MemoryTarget) { w.mu.Lock(); w.memory = t; w.mu.Unlock() }
+
+// MemoryTarget returns what SetMemoryTarget set last.
+func (w *Window) MemoryTarget() platform.MemoryTarget {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.memory
+}
+
+// ErrPageShows is Suspend's error for a page whose window is visible.
+var ErrPageShows = errors.New("fake: the page shows")
+
+// Suspend suspends the page of a window not visible, as WebView2 suspends
+// an invisible web view only; Show and Resume wake it.
+func (w *Window) Suspend(cb func(error)) {
+	w.mu.Lock()
+	visible := w.visible
+	if !visible {
+		w.suspended = true
+	}
+	w.mu.Unlock()
+	if visible {
+		cb(ErrPageShows)
+		return
+	}
+	cb(nil)
+}
+
+func (w *Window) Resume()           { w.mu.Lock(); w.suspended = false; w.mu.Unlock() }
+func (w *Window) IsSuspended() bool { w.mu.Lock(); defer w.mu.Unlock(); return w.suspended }
 
 // TogglePictureInPicture moves the page's video into picture in picture
 // or back, as a page with a video it can move.
@@ -1030,8 +1189,8 @@ func (app) Hide()                                     {}
 func (app) Unhide()                                   {}
 func (app) IsHidden() bool                            { return false }
 func (a app) IsActive() bool                          { return a.b.Active }
-func (app) SetBadge(string)                           {}
-func (app) Badge() string                             { return "" }
+func (a app) SetBadge(text string)                    { a.b.mu.Lock(); a.b.badge = text; a.b.mu.Unlock() }
+func (a app) Badge() string                           { a.b.mu.Lock(); defer a.b.mu.Unlock(); return a.b.badge }
 func (app) Bounce(bool) int                           { return 0 }
 func (app) CancelBounce(int)                          {}
 func (app) SetDockIcon([]byte) error                  { return nil }
@@ -1147,26 +1306,35 @@ func (a app) SetJumpList(list platform.JumpList) error {
 
 type dialogs struct{ b *Backend }
 
-func (d dialogs) ShowOpenDialog(_ platform.Window, o *platform.OpenDialogOptions, cb func([]string, error)) {
+func (d dialogs) ShowOpenDialog(parent platform.Window, o *platform.OpenDialogOptions, cb func([]string, error)) {
 	if f := d.b.OnOpenDialog; f != nil {
-		cb(f(o), nil)
+		cb(answer(d.b, parent, func() []string { return f(o) }), nil)
 		return
 	}
 	cb(d.b.OpenResult, nil)
 }
-func (d dialogs) ShowSaveDialog(_ platform.Window, o *platform.SaveDialogOptions, cb func(string, error)) {
+func (d dialogs) ShowSaveDialog(parent platform.Window, o *platform.SaveDialogOptions, cb func(string, error)) {
 	if f := d.b.OnSaveDialog; f != nil {
-		cb(f(o), nil)
+		cb(answer(d.b, parent, func() string { return f(o) }), nil)
 		return
 	}
 	cb(d.b.SaveResult, nil)
 }
-func (d dialogs) ShowMessageBox(_ platform.Window, o *platform.MessageBoxOptions, cb func(platform.MessageBoxResult, error)) {
+func (d dialogs) ShowMessageBox(parent platform.Window, o *platform.MessageBoxOptions, cb func(platform.MessageBoxResult, error)) {
 	if f := d.b.OnMessageBox; f != nil {
-		cb(f(o), nil)
+		cb(answer(d.b, parent, func() platform.MessageBoxResult { return f(o) }), nil)
 		return
 	}
 	cb(d.b.MessageResult, nil)
+}
+
+// answer returns what a dialog's handler answers, with DialogParent set
+// to the dialog's window while it runs.
+func answer[T any](b *Backend, parent platform.Window, f func() T) T {
+	prev := b.DialogParent
+	b.DialogParent = parent
+	defer func() { b.DialogParent = prev }()
+	return f()
 }
 
 type clipboard struct{ b *Backend }
@@ -1387,9 +1555,20 @@ func (n network) Watch() {
 // it may have changed.
 func (b *Backend) EmitNetwork(status platform.NetworkStatus) { b.h.NetworkChanged(status) }
 
+// Displays are the displays Screen lists, which tests set; without them
+// it is the one fake display below.
+var Displays []platform.Display
+
+// DisplaysChanged reports displays as added, removed or changed, as a
+// backend does.
+func (b *Backend) DisplaysChanged() { b.h.DisplaysChanged() }
+
 type screen struct{}
 
 func (screen) Displays() []platform.Display {
+	if len(Displays) > 0 {
+		return append([]platform.Display(nil), Displays...)
+	}
 	return []platform.Display{{
 		ID: 1, Label: "Fake", Primary: true, ScaleFactor: 2,
 		Bounds:   platform.Rect{Width: 1440, Height: 900},
@@ -1498,9 +1677,27 @@ func (b *Backend) PreferenceReads() int {
 	return b.prefsReads
 }
 
+// tray is a fake tray icon: it records what it was told, which tests
+// read through TrayStates. Only the main thread tells it anything.
 type tray struct {
 	b *Backend
 	h platform.TrayHandler
+	// What the icon was told, in the order of the calls.
+	id                 string
+	image              []byte
+	imageIsTemplate    bool
+	imageWidth         int
+	imageHeight        int
+	accessibilityLabel string
+	fileDropEnabled    bool
+	title              string
+	toolTip            string
+	menu               *platform.Menu
+	activatable        bool
+	removable          bool
+	visible            bool
+	popUps             int
+	destroyed          bool
 }
 
 func (t *tray) Dark() bool {
@@ -1511,8 +1708,31 @@ func (t *tray) Dark() bool {
 
 func (t *tray) SetID(id string) {
 	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	t.id = id
 	t.b.trayIDs = append(t.b.trayIDs, id)
+}
+func (t *tray) SetRemovable(on bool) {
+	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	t.removable = on
+}
+func (t *tray) Visible() bool {
+	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	return t.visible && !t.destroyed
+}
+func (t *tray) SetVisible(visible bool) {
+	t.b.mu.Lock()
+	changed := t.visible != visible && !t.destroyed
+	if !t.destroyed {
+		t.visible = visible
+	}
+	h := t.h
 	t.b.mu.Unlock()
+	if changed && h != nil {
+		h.VisibleChanged(visible)
+	}
 }
 func (t *tray) SetTitleMonospaced(on bool) {
 	if on {
@@ -1522,19 +1742,170 @@ func (t *tray) SetTitleMonospaced(on bool) {
 	}
 }
 
-func (*tray) SetImage([]byte, bool) error { return nil }
-func (*tray) SetTitle(string)             {}
-func (*tray) SetToolTip(string)           {}
-func (*tray) SetMenu(*platform.Menu)      {}
-func (*tray) PopUpMenu(*platform.Menu)    {}
-func (*tray) SetActivatable(bool)         {}
+func (t *tray) SetImage(png []byte, template bool) error {
+	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	if t.b.TrayImageError != nil {
+		return t.b.TrayImageError
+	}
+	t.image, t.imageIsTemplate, t.imageWidth, t.imageHeight = png, template, 0, 0
+	return nil
+}
+func (t *tray) SetImageSize(png []byte, template bool, width, height int) error {
+	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	if t.b.TrayImageError != nil {
+		return t.b.TrayImageError
+	}
+	t.image, t.imageIsTemplate, t.imageWidth, t.imageHeight = png, template, width, height
+	return nil
+}
+func (t *tray) SetAccessibilityLabel(label string) {
+	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	t.accessibilityLabel = label
+}
+func (t *tray) SetFileDropEnabled(enabled bool) {
+	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	t.fileDropEnabled = enabled
+}
+func (t *tray) SetTitle(title string) {
+	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	t.title = title
+}
+func (t *tray) SetToolTip(tip string) {
+	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	t.toolTip = tip
+}
+func (t *tray) SetMenu(m *platform.Menu) {
+	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	t.menu = m
+}
+func (t *tray) PopUpMenu(*platform.Menu) {
+	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	t.popUps++
+}
+func (t *tray) SetActivatable(on bool) {
+	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	t.activatable = on
+}
 
 // Bounds puts the icon in the menu bar above the fake display's work area.
 func (*tray) Bounds() platform.Rect { return platform.Rect{X: 1300, Width: 30, Height: 25} }
 func (t *tray) Destroy() {
 	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	t.destroyed = true
 	t.b.trays = slices.DeleteFunc(t.b.trays, func(x *tray) bool { return x == t })
-	t.b.mu.Unlock()
+}
+
+// TrayState is what a fake tray icon was told.
+type TrayState struct {
+	ID                 string
+	Image              []byte
+	ImageIsTemplate    bool
+	ImageWidth         int
+	ImageHeight        int
+	AccessibilityLabel string
+	FileDropEnabled    bool
+	Title              string
+	ToolTip            string
+	Menu               *platform.Menu
+	Activatable        bool
+	Removable          bool
+	Visible            bool
+	PopUps             int
+	Destroyed          bool
+}
+
+// TrayStates returns what each tray icon was told, in the order they
+// were made, whether they were destroyed since or not.
+func (b *Backend) TrayStates() []TrayState {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	states := make([]TrayState, len(b.trayOrder))
+	for i, t := range b.trayOrder {
+		states[i] = TrayState{
+			ID: t.id, Image: t.image, ImageIsTemplate: t.imageIsTemplate,
+			ImageWidth: t.imageWidth, ImageHeight: t.imageHeight,
+			AccessibilityLabel: t.accessibilityLabel, FileDropEnabled: t.fileDropEnabled,
+			Title: t.title, ToolTip: t.toolTip, Menu: t.menu,
+			Activatable: t.activatable, Removable: t.removable,
+			Visible: t.visible && !t.destroyed, PopUps: t.popUps, Destroyed: t.destroyed,
+		}
+	}
+	return states
+}
+
+// SetTrayVisible simulates the system hiding or showing the i-th tray icon
+// (for example, when the user ⌘-drags a removable icon out of the macOS menu
+// bar), and tells the icon's listeners.
+func (b *Backend) SetTrayVisible(i int, visible bool) {
+	b.mu.Lock()
+	var t *tray
+	if i >= 0 && i < len(b.trayOrder) {
+		t = b.trayOrder[i]
+	}
+	b.mu.Unlock()
+	if t != nil {
+		t.SetVisible(visible)
+	}
+}
+
+// ClickTray simulates the user clicking the i-th tray icon made, and
+// RightClickTray a right click of it, which reach the Tray's listeners.
+func (b *Backend) ClickTray(i int) {
+	b.mu.Lock()
+	var h platform.TrayHandler
+	if i >= 0 && i < len(b.trayOrder) {
+		h = b.trayOrder[i].h
+	}
+	b.mu.Unlock()
+	if h != nil {
+		h.Clicked()
+	}
+}
+
+func (b *Backend) RightClickTray(i int) {
+	b.mu.Lock()
+	var h platform.TrayHandler
+	if i >= 0 && i < len(b.trayOrder) {
+		h = b.trayOrder[i].h
+	}
+	b.mu.Unlock()
+	if h != nil {
+		h.RightClicked()
+	}
+}
+
+func (b *Backend) DragFilesOverTray(i int, over bool) {
+	b.mu.Lock()
+	var h platform.TrayHandler
+	if i >= 0 && i < len(b.trayOrder) && b.trayOrder[i].fileDropEnabled {
+		h = b.trayOrder[i].h
+	}
+	b.mu.Unlock()
+	if h != nil {
+		h.FileDragOver(over)
+	}
+}
+
+func (b *Backend) DropFilesOnTray(i int, paths []string) {
+	b.mu.Lock()
+	var h platform.TrayHandler
+	if i >= 0 && i < len(b.trayOrder) && b.trayOrder[i].fileDropEnabled {
+		h = b.trayOrder[i].h
+	}
+	b.mu.Unlock()
+	if h != nil {
+		h.FilesDropped(paths)
+	}
 }
 
 // Surface is a fake window surface: it records what the content asks of
@@ -1545,6 +1916,7 @@ type Surface struct {
 	Scale float64
 
 	mu          sync.Mutex
+	capture     bool
 	requests    int
 	frames      int
 	pixels      []byte
@@ -1646,6 +2018,22 @@ func (s *Surface) PresentPixels(pix []byte, stride, width, height int) {
 	for y := 0; y < height; y++ {
 		copy(s.pixels[y*4*width:(y+1)*4*width], pix[y*stride:])
 	}
+}
+
+// CaptureKeys records whether the content takes every key first
+// (CapturingKeys).
+func (s *Surface) CaptureKeys(on bool) {
+	s.mu.Lock()
+	s.capture = on
+	s.mu.Unlock()
+}
+
+// CapturingKeys reports whether the content asked for every key first, as
+// a shortcut recorder does while it records.
+func (s *Surface) CapturingKeys() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.capture
 }
 
 func (s *Surface) SetCursor(c platform.Cursor) {

@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-
-	"github.com/egoist/mygo/ui"
 )
 
 // BenchmarkOutput measures how fast the terminal takes a program's output:
@@ -41,7 +39,7 @@ func BenchmarkFrame(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer term.Close()
-	tt := ui.NewTester(func(c *ui.Context) { View(c, term).Fill() }, 1600, 1000)
+	tt := newTester(func() { View(term).Style(fill) }, 1600, 1000)
 	tt.SetScale(2)
 	i := 0
 	for b.Loop() {
@@ -68,7 +66,7 @@ func BenchmarkScroll(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer term.Close()
-			tt := ui.NewTester(func(c *ui.Context) { View(c, term).Fill() }, 1600, 1000)
+			tt := newTester(func() { View(term).Style(fill) }, 1600, 1000)
 			tt.SetScale(2)
 			i := 0
 			line := func() []byte {
@@ -84,6 +82,36 @@ func BenchmarkScroll(b *testing.B) {
 					term.write(line())
 				}
 				tt.Frame()
+			}
+		})
+	}
+}
+
+// BenchmarkRightClick measures a secondary click with the scrollback selected.
+func BenchmarkRightClick(b *testing.B) {
+	if err := Load(); err != nil {
+		b.Skip(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		action RightClickAction
+	}{{"ignore", RightClickIgnore}, {"copy", RightClickCopy}} {
+		b.Run(tc.name, func(b *testing.B) {
+			term, err := New(Options{Conn: newPipe(), RightClick: tc.action})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer term.Close()
+			tt := newTester(func() { show(term) }, 800, 600)
+			term.Feed([]byte(strings.Repeat("the quick brown fox jumps over the lazy dog\r\n", 1000)))
+			tt.Frame()
+			x, y := cellCenter(term, 1, 0)
+			tt.Command("selectAll")
+			for b.Loop() {
+				tt.RightClickAt(x, y)
+				if tc.action == RightClickCopy {
+					tt.Command("selectAll")
+				}
 			}
 		})
 	}

@@ -36,7 +36,8 @@ code of your own.
   Tools › NDK), on any system. The Go code is a shared library for each
   ABI, linked by the NDK's clang, and Gradle builds the app; the CLI finds
   the SDK in its usual place or `ANDROID_HOME`, the NDK in the SDK or
-  `ANDROID_NDK_HOME`, and Android Studio's JDK or `JAVA_HOME`.
+  `ANDROID_NDK_HOME`, and Android Studio's JDK or `JAVA_HOME`, any JDK
+  from 17 on.
 
 Desktop builds still need neither cgo nor these tools.
 
@@ -85,9 +86,9 @@ the host, a plugin, the resources or the configuration builds and installs the
 whole app again.
 
 Go can't swap code in a running program, so a change restarts the app, and the
-app comes back where it was. Scroll offsets, where a `ui.Router` is and what
-widgets keep with `ui.Local` return by themselves. One line brings back the app's
-own values, unexported fields and all, with no tags or methods on its types:
+app comes back where it was. Scroll offsets and where a `ui.Router` is return by
+themselves. One line brings back the app's own values, the values of its signals,
+unexported fields and all, with no tags or methods on its types:
 
 ```go
 a := &app{tab: 0}
@@ -156,6 +157,10 @@ running after `mygo dev` ends, as starting it again is slow.
   and `App.OnActivate`. Frames stop in between. The system may end an app in
   the background: `App.OnSaveState` keeps what it needs to come back, which
   the next launch finds in `App.RestoredState`.
+- **File associations** (`fileAssociations`) list the app in the Files app
+  for their files, which reach `App.OnOpenFile`: on iOS where they are, on
+  Android as copies in the app's cache. On Android the app is also a target
+  of the Share sheet for their MIME types.
 - **Memory**: `App.OnMemoryWarning` is called as the system runs short. Native
   UI lets go of its renderer's textures and its caches of text then, and the
   next frame makes them again.

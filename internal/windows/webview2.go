@@ -16,10 +16,12 @@ const (
 	envCreateWebResourceResponse = 4
 
 	// ICoreWebView2Controller, ICoreWebView2Controller2
+	ctlGetIsVisible                      = 3
 	ctlPutIsVisible                      = 4
 	ctlPutBounds                         = 6
 	ctlGetZoomFactor                     = 7
 	ctlPutZoomFactor                     = 8
+	ctlAddZoomFactorChanged              = 9
 	ctlMoveFocus                         = 12
 	ctlAddAcceleratorKeyPressed          = 19
 	ctlNotifyParentWindowPositionChanged = 23
@@ -54,6 +56,8 @@ const (
 	wvAddDocumentTitleChanged                = 46
 	wvGetDocumentTitle                       = 48
 	wvOpenDevToolsWindow                     = 51
+	wvAddContainsFullScreenElementChanged    = 52
+	wvGetContainsFullScreenElement           = 54
 	wvAddWebResourceRequested                = 55
 	wvAddWebResourceRequestedFilter          = 57
 	wvRemoveWebResourceRequestedFilter       = 58
@@ -66,6 +70,7 @@ const (
 	setPutIsStatusBarEnabled             = 10
 	setPutAreDevToolsEnabled             = 12
 	setPutAreDefaultContextMenusEnabled  = 14
+	setGetIsZoomControlEnabled           = 17
 	setPutIsZoomControlEnabled           = 18
 	set2GetUserAgent                     = 21
 	set2PutUserAgent                     = 22
@@ -73,6 +78,11 @@ const (
 	// ICoreWebView2Settings3
 	set3GetAreBrowserAcceleratorKeysEnabled = 23
 	set3PutAreBrowserAcceleratorKeysEnabled = 24
+
+	// ICoreWebView2Settings4. Password autosave is 25 and 26, and stays at
+	// WebView2's default, which is off.
+	set4GetIsGeneralAutofillEnabled = 27
+	set4PutIsGeneralAutofillEnabled = 28
 
 	// ICoreWebView2Settings5, ICoreWebView2Settings6
 	set5GetIsPinchZoomEnabled       = 29
@@ -127,16 +137,25 @@ const (
 	dlStartGetResultFilePath      = 6
 	dlStartPutResultFilePath      = 7
 	dlStartPutHandled             = 9
+	dlOpAddBytesReceivedChanged   = 3
 	dlOpAddStateChanged           = 7
 	dlOpGetURI                    = 9
+	dlOpGetTotalBytesToReceive    = 12
+	dlOpGetBytesReceived          = 13
 	dlOpGetState                  = 16
 	dlOpGetInterruptReason        = 17
-	permGetURI                    = 3
-	permGetKind                   = 4
-	permPutState                  = 7
-	accelGetKeyEventKind          = 3
-	accelGetVirtualKey            = 4
-	accelPutHandled               = 8
+	dlOpCancel                    = 18
+	dlOpPause                     = 19
+	dlOpResume                    = 20
+	// dlInterruptUserPaused is the interrupt reason Pause reports: the
+	// download is interrupted while paused, and Resume continues it.
+	dlInterruptUserPaused = 28
+	permGetURI            = 3
+	permGetKind           = 4
+	permPutState          = 7
+	accelGetKeyEventKind  = 3
+	accelGetVirtualKey    = 4
+	accelPutHandled       = 8
 )
 
 // ICoreWebView2_8, whose methods follow ICoreWebView2_7's PrintToPdf (80)
@@ -150,6 +169,29 @@ const (
 	wv8PutIsMuted                       = 84
 	wv8AddIsDocumentPlayingAudioChanged = 85
 	wv8GetIsDocumentPlayingAudio        = 87
+)
+
+// ICoreWebView2_3 follows ICoreWebView2_2's methods, the last of which is
+// get_Environment (67), in WebView2.h: TrySuspend (68), Resume (69),
+// get_IsSuspended (70), then SetVirtualHostNameToFolderMapping (71) and
+// ClearVirtualHostNameToFolderMapping (72), before ICoreWebView2_4's
+// add_FrameCreated (73). TrySuspend's completion handler is called with
+// an HRESULT and a BOOL telling whether the web view was suspended.
+const (
+	wv3TrySuspend     = 68
+	wv3Resume         = 69
+	wv3GetIsSuspended = 70
+)
+
+// ICoreWebView2_19 follows ICoreWebView2_18's
+// remove_LaunchingExternalUriScheme (118) in WebView2.h with
+// get_MemoryUsageTargetLevel (119) and put_MemoryUsageTargetLevel (120),
+// before ICoreWebView2_20's get_FrameId (121). The level is a
+// COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL: NORMAL (0) or LOW (1), as
+// platform.MemoryTarget's values.
+const (
+	wv19GetMemoryUsageTargetLevel = 119
+	wv19PutMemoryUsageTargetLevel = 120
 )
 
 // ICoreWebView2_22 (SDK 1.0.2651.64, runtime 127) follows
@@ -168,14 +210,17 @@ var (
 	iidICoreWebView2Controller2                  = guid("c979903e-d4ca-4228-92eb-47ee3fa96eab")
 	iidICoreWebView2Settings2                    = guid("ee9a0f68-f46c-4e32-ac23-ef8cac224d2a")
 	iidICoreWebView2Settings3                    = guid("fdb5ab74-af33-4854-84f0-0a631deb5eba")
+	iidICoreWebView2Settings4                    = guid("cb56846c-4168-4d53-b04f-03b6d6796ff2")
 	iidICoreWebView2Settings5                    = guid("183e7052-1d03-43a0-ab99-98e043b66b39")
 	iidICoreWebView2Settings6                    = guid("11cb3acd-9bc8-43b8-83bf-f40753714f87")
 	iidICoreWebView2WebMessageReceivedEventArgs2 = guid("06fc7ab7-c90c-4297-9389-33ca01cf6d5e")
 	iidICoreWebView2NavigationStartingEventArgs3 = guid("ddffe494-4942-4bd2-ab73-35b8ff40e19f")
 	iidICoreWebView2File                         = guid("f2c19559-6bc1-4583-a757-90021be9afec")
+	iidICoreWebView2_3                           = guid("a0d6df20-3b92-416d-aa0c-437a9c727857")
 	iidICoreWebView2_4                           = guid("20d02d59-6df2-42dc-bd06-f98a694b1302")
 	iidICoreWebView2_8                           = guid("e9632730-6e1e-43ab-b7b8-7b2c9e62e094")
 	iidICoreWebView2_13                          = guid("f75f09a8-667e-4983-88d6-c8773f315e84")
+	iidICoreWebView2_19                          = guid("6921f954-79b0-437f-a997-c85811897c68")
 	iidICoreWebView2_22                          = guid("db75dfc7-a857-4632-a398-6969dde26c0a")
 	iidICoreWebView2Profile2                     = guid("fa740d4b-5eae-4344-a8ad-74be31925397")
 	iidICoreWebView2Environment8                 = guid("d6eb91dd-c3d2-45e5-bd29-6dc2bc4de9cf")

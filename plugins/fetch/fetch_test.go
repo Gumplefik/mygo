@@ -2,6 +2,7 @@ package fetch
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -116,6 +117,137 @@ func TestFetch(t *testing.T) {
 	deny := New(Options{Allow: func(r *http.Request) bool { return r.URL.Path != "/echo" }}).Service.(*service)
 	if _, err = run(t, deny, request{URL: srv.URL + "/echo", Method: "GET"}); err == nil || !strings.Contains(err.Error(), "does not allow") {
 		t.Errorf("Allow: %v", err)
+	}
+}
+
+func TestFetchAllowRedirect(t *testing.T) {
+	var deniedHits int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/start", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/middle", http.StatusFound)
+	})
+	mux.HandleFunc("/middle", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/denied", http.StatusFound)
+	})
+	mux.HandleFunc("/denied", func(w http.ResponseWriter, r *http.Request) { deniedHits++ })
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	s := New(Options{Client: srv.Client(), Allow: func(r *http.Request) bool {
+		return r.URL.Path != "/denied"
+	}}).Service.(*service)
+
+	parts, err := run(t, s, request{URL: srv.URL + "/start", Method: "GET"})
+	if err == nil || !strings.Contains(err.Error(), "does not allow") || len(parts) != 0 || deniedHits != 0 {
+		t.Errorf("follow denied redirect: parts=%v, err=%v, denied hits=%d", parts, err, deniedHits)
+	}
+	parts, err = run(t, s, request{URL: srv.URL + "/middle", Method: "GET", Redirect: "manual"})
+	if err != nil || len(parts) == 0 || parts[0].Status != http.StatusFound || deniedHits != 0 {
+		t.Errorf("manual redirect: parts=%v, err=%v, denied hits=%d", parts, err, deniedHits)
+	}
+}
+
+func TestFetchRedirectDowngradeRefused(t *testing.T) {
+	var hits int
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		io.WriteString(w, r.Header.Get("Authorization"))
+	}))
+	defer target.Close()
+	var tls *httptest.Server
+	tls = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/next":
+			io.WriteString(w, r.Header.Get("Authorization"))
+		case "/secure":
+			http.Redirect(w, r, tls.URL+"/next", http.StatusTemporaryRedirect)
+		case "/chain":
+			http.Redirect(w, r, tls.URL+"/middle", http.StatusTemporaryRedirect)
+		case "/middle":
+			http.Redirect(w, r, target.URL+"/next", http.StatusTemporaryRedirect)
+		case "/ftp":
+			http.Redirect(w, r, "ftp://127.0.0.1/next", http.StatusTemporaryRedirect)
+		default:
+			http.Redirect(w, r, target.URL+"/next", http.StatusTemporaryRedirect)
+		}
+	}))
+	defer tls.Close()
+	s := New(Options{Client: tls.Client()}).Service.(*service)
+	req := func(path string) request {
+		return request{
+			URL:     tls.URL + path,
+			Method:  "POST",
+			Headers: [][2]string{{"Authorization", "Bearer SECRET"}},
+			Body:    []byte(`{"n":1}`),
+		}
+	}
+
+	// An https to http redirect is refused before the plaintext hop:
+	// credentials and body never reach it, and no part is sent.
+	parts, err := run(t, s, req("/items"))
+	if err == nil || !strings.Contains(err.Error(), "https-to-http") {
+		t.Errorf("downgrade redirect: err=%v, want refused", err)
+	}
+	if hits != 0 || len(parts) != 0 {
+		t.Errorf("downgrade redirect: parts=%v, http target hits=%d", parts, hits)
+	}
+
+	// The downgrade at the end of an https chain is refused too.
+	if _, err = run(t, s, req("/chain")); err == nil || !strings.Contains(err.Error(), "https-to-http") || hits != 0 {
+		t.Errorf("chain downgrade: err=%v, hits=%d, want refused", err, hits)
+	}
+
+	// A redirect to a non-http(s) scheme is refused by the wrapper,
+	// not left to the transport.
+	if _, err = run(t, s, req("/ftp")); err == nil || !strings.Contains(err.Error(), "refused a redirect") || hits != 0 {
+		t.Errorf("ftp redirect: err=%v, hits=%d, want refused", err, hits)
+	}
+
+	// A client policy that rewrites the scheme to http after the
+	// first check is refused on the re-check.
+	mutating := New(Options{Client: &http.Client{
+		Transport: tls.Client().Transport,
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			r.URL.Scheme = "http"
+			return nil
+		},
+	}}).Service.(*service)
+	if _, err = run(t, mutating, req("/secure")); err == nil || !strings.Contains(err.Error(), "https-to-http") || hits != 0 {
+		t.Errorf("mutated downgrade: err=%v, hits=%d, want refused", err, hits)
+	}
+
+	// Manual mode returns the downgrade response itself, unfollowed.
+	manual := req("/items")
+	manual.Redirect = "manual"
+	parts, err = run(t, s, manual)
+	if err != nil || len(parts) == 0 || parts[0].Status != http.StatusTemporaryRedirect || hits != 0 {
+		t.Errorf("manual downgrade: parts=%v, err=%v, hits=%d", parts, err, hits)
+	}
+
+	// An https to https redirect still follows, headers intact.
+	parts, err = run(t, s, req("/secure"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parts[0].Status != 200 || !parts[0].Redirected || body(parts) != "Bearer SECRET" {
+		t.Errorf("secure redirect: %+v body %q", parts[0], body(parts))
+	}
+}
+
+func TestFetchEmptyBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		fmt.Fprintf(w, "%s %v %q %q", r.Method, r.TransferEncoding, r.Header.Get("Content-Length"), b)
+	}))
+	defer srv.Close()
+	s := New(Options{}).Service.(*service)
+	for _, method := range []string{"POST", "PUT", "PATCH"} {
+		parts, err := run(t, s, request{URL: srv.URL, Method: method, Body: []byte{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := body(parts), method+` [] "0" ""`; got != want {
+			t.Errorf("%s with an empty body: the server got %s, want %s", method, got, want)
+		}
 	}
 }
 

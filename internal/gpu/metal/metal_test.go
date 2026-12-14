@@ -187,6 +187,13 @@ func TestDrawsAsTheCPURenderer(t *testing.T) {
 		}
 		gputest.Compare(t, "metal-translated"+[]string{"", "-between-pixels"}[i], pix, s.Width*4, s)
 	}
+	for i, s := range gputest.ScaledGlyphsScenes() {
+		pix, err := r.renderOffscreen(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gputest.Compare(t, fmt.Sprintf("metal-scaled-glyphs-%d", i), pix, s.Width*4, s)
+	}
 	for range 2 {
 		s = gputest.MaskedClipScene()
 		pix, err := r.renderOffscreen(s)
@@ -286,11 +293,99 @@ func TestTrimDrawables(t *testing.T) {
 		if !r.trimmed {
 			t.Error("idle trim did not shrink the drawables")
 		}
+		// The presenter fetched a drawable of the new size, which has the
+		// layer let go of those of the old one (#2040).
+		if d := r.pre.take(); d == 0 {
+			t.Error("trimming fetched no drawable of the new size")
+		} else {
+			tex := send(d, "texture")
+			if w, h := int(send(tex, "width")), int(send(tex, "height")); w != 1 || h != 1 {
+				t.Errorf("trimming fetched a drawable of %d×%d, want 1×1", w, h)
+			}
+			send(d, "release")
+		}
 		r.fit(800, 600, 1)
 		if r.trimmed {
 			t.Error("next frame did not restore the drawables")
 		}
 	})
+}
+
+// TestOccludedTrim checks that a window nothing of which shows gives back
+// its drawables occludedTrimAfter after its last frame, rather than
+// trimAfter, and has nothing more to give back once it did (#2040).
+func TestOccludedTrim(t *testing.T) {
+	if err := load(); err != nil {
+		t.Skip("no Metal:", err)
+	}
+	var layer id
+	pool(func() { layer = send(class("CALayer"), "new") })
+	if layer == 0 {
+		t.Skip("no Core Animation")
+	}
+	defer pool(func() { release(&layer) })
+	r, err := New(uintptr(layer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Release()
+	pool(func() { r.fit(800, 600, 1) })
+	// armed reports whether the trim fires after from the time between
+	// before and now.
+	armed := func(before time.Time, after time.Duration) bool {
+		return r.trimArmed && !r.trimAt.Before(before.Add(after)) && !r.trimAt.After(time.Now().Add(after))
+	}
+	before := time.Now()
+	r.lastRender = before
+	r.armTrim()
+	if !armed(before, trimAfter) {
+		t.Errorf("a window that shows trims in %v, want %v", r.trimAt.Sub(before), trimAfter)
+	}
+	before = time.Now()
+	r.SetOccluded(true)
+	if !armed(before, occludedTrimAfter) {
+		t.Errorf("out of sight, the trim fires in %v, want %v", r.trimAt.Sub(before), occludedTrimAfter)
+	}
+	r.lastRender = time.Now().Add(-time.Hour)
+	r.trimIfIdle()
+	if !r.trimmed {
+		t.Fatal("a window out of sight kept its drawables")
+	}
+	// Trimmed, it has nothing to give back until it draws again.
+	r.SetOccluded(false)
+	r.SetOccluded(true)
+	if r.trimArmed {
+		t.Error("a window trimmed armed its trim again as it went out of sight")
+	}
+	r.pre.drain()
+	pool(func() { r.fit(800, 600, 1) })
+	if r.trimmed {
+		t.Error("the next frame did not make the drawables again")
+	}
+}
+
+func TestTrimWait(t *testing.T) {
+	for _, c := range []struct {
+		since          time.Duration
+		occluded, busy bool
+		want           time.Duration
+	}{
+		{0, false, false, trimAfter},
+		{time.Second, false, false, trimAfter - time.Second},
+		{trimAfter, false, false, 0},
+		{0, true, false, occludedTrimAfter},
+		{occludedTrimAfter, true, false, 0},
+		{time.Second, true, false, 0},
+		// A frame waiting for its drawable, or a fetch in flight, puts
+		// the trim off.
+		{trimAfter, false, true, occludedTrimAfter},
+		{time.Second, true, true, occludedTrimAfter},
+		{100 * time.Millisecond, true, true, occludedTrimAfter - 100*time.Millisecond},
+	} {
+		if got := trimWait(c.since, c.occluded, c.busy); got != c.want {
+			t.Errorf("trimWait(%v, occluded %v, busy %v) = %v, want %v", c.since, c.occluded, c.busy, got, c.want)
+		}
+	}
 }
 
 // TestChangedSince checks what frames drawn in memory copy into the
@@ -741,6 +836,47 @@ func TestSplitsDrawTheSamePixels(t *testing.T) {
 		t.Error("nothing was split")
 	}
 	r.b.NoRingSplit, r.b.NoShadowSplit = false, false
+}
+
+// TestSharedClipsDrawTheSamePixels draws every identity case, and the
+// cards of nested clips of #3404, with what the shader cuts by its clip
+// alone within the frame's scissor rectangle (gpu.Builder.NoShareClips)
+// and within its clip's, in BGRA8 and float16, and requires the same
+// bytes.
+func TestSharedClipsDrawTheSamePixels(t *testing.T) {
+	r, err := newRenderer()
+	if err != nil {
+		unavailable(t, err)
+	}
+	defer r.Release()
+	defer func() { r.b.NoShareClips = false }()
+	cases := identityCases()
+	for _, c := range gputest.NestedClipsCases() {
+		cases = append(cases, gputest.CullCase{Name: c.Name, Scene: c.Scene},
+			gputest.CullCase{Name: c.Name + " (transformed scene)", Scene: gputest.Transformed(c.Scene)},
+			gputest.CullCase{Name: c.Name + " (continuous)", Scene: gputest.Continuously(c.Scene)})
+	}
+	fewer := 0
+	for _, wide := range []bool{false, true} {
+		if wide && !r.SetWide(true) {
+			t.Log("no wide target:", r.wideErr)
+			continue
+		}
+		for _, c := range cases {
+			r.b.NoShareClips = false
+			shared := renderRaw(t, r, c.Scene, wide)
+			n := len(r.b.Batches)
+			r.b.NoShareClips = true
+			kept := renderRaw(t, r, c.Scene, wide)
+			fewer += len(r.b.Batches) - n
+			if d := differing(shared, kept); d != 0 {
+				t.Errorf("%s wide=%v: %d bytes differ between the frame's scissor rectangle and the clips'", c.Name, wide, d)
+			}
+		}
+	}
+	if fewer <= 0 {
+		t.Errorf("sharing the frame's scissor rectangle saved %d batches", fewer)
+	}
 }
 
 // TestCornerSplitDrawsTheSamePixels draws every identity case, and each
@@ -1423,4 +1559,27 @@ func TestGPUSourceFallsBackToPixels(t *testing.T) {
 	if r, b := center(); r < 200 || b > 50 {
 		t.Fatalf("the pixels draw red %d blue %d, not red", r, b)
 	}
+}
+
+// TestImageLargerThanTextures draws an image taller than the device's
+// textures can be, which Metal aborted the process on (#3343), and one
+// taller than a limit lowered as the image changes.
+func TestImageLargerThanTextures(t *testing.T) {
+	r, err := newRenderer()
+	if err != nil {
+		unavailable(t, err)
+	}
+	defer r.Release()
+	render := func(s *scene.Scene) []byte {
+		pix, err := r.renderOffscreen(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pix
+	}
+	gputest.LargeImage(t, r.maxTexture+2, render)
+	limit := r.maxTexture
+	defer func() { r.maxTexture = limit }()
+	r.maxTexture = 16
+	gputest.LargeImage(t, 64, render)
 }

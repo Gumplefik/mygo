@@ -65,6 +65,11 @@ type window struct {
 	// tabs is the bar of tabs the window is on, in tab tabIndex.
 	tabs     *tabBar
 	tabIndex int
+	// sheet tells that this window is presented as a native sheet, with
+	// sheetDetents resting heights and sheetH hearing of it.
+	sheet        bool
+	sheetDetents int
+	sheetH       platform.SheetHandler
 	// devTools says its developer tools are on, in a development build.
 	devTools bool
 	// parent is the surface's window this one shows under, as a web view in
@@ -108,11 +113,11 @@ func (b *Backend) makeWindow(opts *platform.WindowOptions, h platform.WindowHand
 		ID: w.id, Surface: opts.Surface, OwnScene: opts.OwnScene, Schemes: opts.Schemes, Scripts: src, ScriptFlags: flags,
 		UserAgent: opts.UserAgent, UserAgentSuffix: opts.UserAgentSuffix, Inspectable: opts.DevTools,
 		Autoplay: opts.Autoplay, SwipeNavigation: opts.SwipeNavigation, PinchZoom: opts.PinchZoom,
+		NoBackgroundThrottling: opts.NoBackgroundThrottling, ScrollToContainer: opts.ScrollToContainer,
 		ViewType: viewType, ViewArgs: viewArgs,
 	}
 	if parent != nil {
 		c.Parent = parent.id
-		parent.children = append(parent.children, w)
 	}
 	if opts.BackgroundColor != nil {
 		c.Background, c.HasBackground = rgba(*opts.BackgroundColor), true
@@ -128,6 +133,11 @@ func (b *Backend) makeWindow(opts *platform.WindowOptions, h platform.WindowHand
 		w.s.handle = uintptr(r.Layer) // iOS's layer; Android's window comes with SurfaceChanged
 	}
 	b.windows[w.id] = w
+	if parent != nil {
+		// Only a window the host made joins its parent's children:
+		// a refused creation leaves nothing to close or retain.
+		parent.children = append(parent.children, w)
+	}
 	if w.zoom != 1 && !opts.Surface {
 		b.call(&wire.SetZoom{ID: w.id, Factor: w.zoom}, nil)
 	}
@@ -220,6 +230,7 @@ func (w *window) SetActiveAppearance(bool)                   {}
 func (w *window) SetWindowButtonsTheme(string)               {}
 func (w *window) SetProgressBar(string, float64)             {}
 func (w *window) FlashFrame(bool)                            {}
+func (w *window) SetAspectRatio(float64)                     {}
 func (w *window) SetSkipTaskbar(bool)                        {}
 func (w *window) SetVisibleOnAllWorkspaces(bool)             {}
 func (w *window) SetIcon([]byte) error                       { return nil }
@@ -310,7 +321,7 @@ func (w *window) Close() {
 	}
 	old := w.b.front()
 	w.b.unshow(w)
-	w.closed, w.visible = true, false
+	w.closed, w.visible, w.sheet = true, false, false
 	w.b.call(&wire.CloseWindow{ID: w.id}, nil)
 	delete(w.b.windows, w.id)
 	if w.s != nil {
@@ -406,6 +417,12 @@ func (w *window) GPUProcessID() int    { return 0 }
 func (w *window) IsAudible() bool      { return false }
 func (w *window) SetAudioMuted(m bool) { w.muted = m }
 func (w *window) IsAudioMuted() bool   { return false }
+
+// The phones' web views have no memory target or suspension MyGo reaches.
+func (w *window) SetMemoryTarget(platform.MemoryTarget) {}
+func (w *window) Suspend(cb func(error))                { cb(platform.ErrUnsupported) }
+func (w *window) Resume()                               {}
+func (w *window) IsSuspended() bool                     { return false }
 func (w *window) CaptureState(platform.CaptureKind) platform.CaptureState {
 	return platform.CaptureNone
 }

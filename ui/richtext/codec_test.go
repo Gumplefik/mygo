@@ -24,7 +24,7 @@ func sample() Text {
 		Paragraph{Style: ParagraphStyle{Quote: true}, Runs: []Run{{Text: "A quote"}}},
 		Paragraph{Style: ParagraphStyle{CodeBlock: true}, Runs: []Run{{Text: "a := 1"}}},
 		Paragraph{Style: ParagraphStyle{CodeBlock: true}, Runs: []Run{{Text: "b := 2"}}},
-		Paragraph{Style: ParagraphStyle{Align: ui.Center}, Runs: []Run{{Text: "mid", Attributes: Attributes{Underline: true, Strikethrough: true}}, {Text: " and "}, {Text: "x()", Attributes: Attributes{Code: true}}}},
+		Paragraph{Style: ParagraphStyle{Align: AlignCenter}, Runs: []Run{{Text: "mid", Attributes: Attributes{Underline: true, Strikethrough: true}}, {Text: " and "}, {Text: "x()", Attributes: Attributes{Code: true}}}},
 	)
 }
 
@@ -90,8 +90,11 @@ func TestParseForeignHTML(t *testing.T) {
 	}
 	// Whitespace collapses; scripts and styles are left out.
 	got = ParseHTML("<style>p{}</style><p>  a \n  b  </p><script>x()</script><p>c<br>d</p>")
-	if s := got.String(); s != "a b\nc\nd" {
+	if s := got.String(); s != "a b\nc"+string(LineSeparator)+"d" {
 		t.Fatalf("text %q", s)
+	}
+	if s := got.PlainText(); s != "a b\nc\nd" {
+		t.Fatalf("plain text %q", s)
 	}
 }
 
@@ -130,7 +133,7 @@ func TestCopyPaste(t *testing.T) {
 	if got := runsOf(doc.Text().Slice(0, 2)); got != "*hi*" {
 		t.Fatalf("pasted HTML %q", got)
 	}
-	tt.Command("pasteAndMatchStyle")
+	tt.Key(ui.Cmd|ui.Shift|ui.Alt, ui.KeyV)
 	if got := runsOf(doc.Text().Slice(0, 4)); got != "*hihi*" {
 		t.Fatalf("pasted matching the style %q", got)
 	}
@@ -171,11 +174,32 @@ func TestParseRTF(t *testing.T) {
 	if r := runsOf(got.Slice(first, 39)); r != "Plain |*bold*| and |_italic_|, café € |[site]| end." {
 		t.Fatalf("runs %q", r)
 	}
-	if st := got.ParagraphStyleAt(45); st.Align != ui.Center {
+	if st := got.ParagraphStyleAt(45); st.Align != AlignCenter {
 		t.Fatalf("centered: %+v", st)
 	}
 	if st := got.ParagraphStyleAt(got.Len()); st.List != Bullets {
 		t.Fatalf("list: %+v", st)
+	}
+}
+
+// TestRTFListTable checks that the list tables TextEdit writes before the
+// text make no paragraph an item: only the paragraphs that say \\ls are.
+func TestRTFListTable(t *testing.T) {
+	rtf := `{\rtf1\ansi\ansicpg1252\cocoartf2908
+{\fonttbl\f0\froman\fcharset0 Times-Roman;}
+{\*\listtable{\list\listtemplateid1\listhybrid{\listlevel\levelnfc23\levelnfcn23\leveljc0\leveljcn0\levelfollow0\levelstartat0\levelspace360\levelindent0{\*\levelmarker \{disc\}}{\leveltext\leveltemplateid1\'01\uc0\u8226 ;}{\levelnumbers;}\fi-360\li720\lin720 }{\listname ;}\listid1}}
+{\*\listoverridetable{\listoverride\listid1\listoverridecount0\ls1}}
+\pard\pardeftab720\sa240\partightenfactor0
+\f0\fs24 \cf0 Title\
+\pard\tx220\tx720\pardeftab720\li720\fi-720\partightenfactor0
+\ls1\ilvl0\cf0 {\listtext	\uc0\u8226 	}item\
+}`
+	var got []string
+	for _, p := range ParseRTF([]byte(rtf)).Paragraphs() {
+		got = append(got, fmt.Sprintf("%d:%s", p.Style.List, plainOf(p)))
+	}
+	if want := "0:Title|1:item"; strings.Join(got, "|") != want {
+		t.Errorf("got %q, want %q", strings.Join(got, "|"), want)
 	}
 }
 
@@ -240,7 +264,7 @@ func TestCodecsSanitize(t *testing.T) {
 		t.Error(err)
 	}
 	// Another app's copy with the name of this one's is its own text.
-	encodeClip(NewText("my old copy"))
+	clipboardData(NewText("my old copy"))
 	if got, _ := decodeClip([]byte(`{"copy":"1","paragraphs":[{"runs":[{"text":"theirs"}]}]}`)); got.String() != "theirs" {
 		t.Errorf("pasted %q", got.String())
 	}
@@ -281,5 +305,199 @@ e\_mail vis{\v hid}ible\par alpha\cell beta\cell\row {\field{\*\fldinst HYPERLIN
 	}
 	if l := at.AttributesAt(at.Len() - 1).Link; l != "#top" {
 		t.Errorf("link %q", l)
+	}
+}
+
+// TestParseHTMLLineBreaks checks that a <br> breaks a line as browsers
+// break it, with a LineSeparator in its paragraph: the last content of a
+// block adds no line after it.
+func TestParseHTMLLineBreaks(t *testing.T) {
+	for _, c := range []struct{ html, want string }{
+		{"<p>a</p><p></p><p>b</p>", "a\n\nb"},
+		{"<p>a</p><p><br></p><p>b</p>", "a\n\nb"},
+		{"<p><br></p><p>z</p>", "\nz"},
+		{"<p>a<br></p><p>z</p>", "a\nz"},
+		{"<p>a<br><br></p><p>z</p>", "a\u2028\nz"},
+		{"<p>a<br>b</p>", "a\u2028b"},
+		{"<p>a<br><br>b</p>", "a\u2028\u2028b"},
+		{"<p><b>a<br></b> </p><p>z</p>", "a\nz"},
+		{"<p>a<br></p><p></p><p>z</p>", "a\n\nz"},
+		{"<div>a</div><div><br></div><div>b</div>", "a\n\nb"},
+		{"<div>a<br></div><div>z</div>", "a\nz"},
+		{"<div>a<br><p>b</p></div>", "a\nb"},
+		{"<ul><li>a<br></li><li>b</li></ul>", "a\nb"},
+		{"<h1>a<br></h1><p>z</p>", "a\nz"},
+		{"<h2><br></h2><p>z</p>", "\nz"},
+		{"<blockquote><p><br></p></blockquote><p>z</p>", "\nz"},
+		{"a<br>b<br>", "a\u2028b"},
+		{"<p>a <br>  b</p>", "a\u2028b"},
+	} {
+		if got := ParseHTML(c.html).String(); got != c.want {
+			t.Errorf("%s: %q, want %q", c.html, got, c.want)
+		}
+	}
+}
+
+// TestHTMLBlankParagraphs checks that blank paragraphs come back from
+// HTML as many as they were, not one more each time.
+func TestHTMLBlankParagraphs(t *testing.T) {
+	blank := Paragraph{}
+	a := Paragraph{Runs: []Run{{Text: "a"}}}
+	b := Paragraph{Runs: []Run{{Text: "b"}}}
+	code := Paragraph{Style: ParagraphStyle{CodeBlock: true}}
+	x := Paragraph{Style: ParagraphStyle{CodeBlock: true}, Runs: []Run{{Text: "x"}}}
+	task := Paragraph{Style: ParagraphStyle{List: Tasks}}
+	for _, in := range []Text{
+		TextOf(a, blank, b),
+		TextOf(a, blank, blank, blank, b),
+		TextOf(blank, a),
+		TextOf(a, Paragraph{Style: ParagraphStyle{Heading: 2}}, b),
+		TextOf(a, Paragraph{Style: ParagraphStyle{Quote: true}}, b),
+		TextOf(a, code, b),
+		TextOf(x, code, b),
+		TextOf(a, x, code),
+		TextOf(code),
+		TextOf(Paragraph{Style: ParagraphStyle{Heading: 1}, Runs: []Run{{Text: "a"}}}, task),
+		TextOf(a, task),
+		TextOf(a, b, Paragraph{Style: ParagraphStyle{List: Bullets}}),
+		TextOf(a, Paragraph{Style: ParagraphStyle{List: Numbers}}),
+		TextOf(a, Paragraph{Style: ParagraphStyle{List: Tasks, Checked: true, Indent: 1}}),
+		TextOf(Paragraph{Style: ParagraphStyle{List: Bullets}, Runs: []Run{{Text: "a"}}}, Paragraph{Style: ParagraphStyle{List: Bullets}},
+			Paragraph{Style: ParagraphStyle{List: Bullets}, Runs: []Run{{Text: "b"}}}),
+	} {
+		html := in.HTML()
+		out := ParseHTML(html)
+		if !out.Equal(in) {
+			t.Errorf("%s: %q, want %q", html, out.String(), in.String())
+		}
+		if again := ParseHTML(out.HTML()); !again.Equal(in) {
+			t.Errorf("%s again: %q, want %q", html, again.String(), in.String())
+		}
+	}
+}
+
+// What is under a list item, a paragraph after its first, a block of code
+// or a heading, stays in the item through HTML, both ways: a browser's or
+// GitHub's item of several paragraphs pastes as one item, not one each.
+func TestHTMLUnderItem(t *testing.T) {
+	p := func(st ParagraphStyle, s string) Paragraph {
+		para := Paragraph{Style: st}
+		if s != "" {
+			para.Runs = []Run{{Text: s}}
+		}
+		return para
+	}
+	item := ParagraphStyle{List: Bullets}
+	num := ParagraphStyle{List: Numbers}
+	under := ParagraphStyle{Indent: 1}
+	for _, in := range []Text{
+		TextOf(p(item, "a"), p(under, "b"), p(item, "c")),
+		TextOf(p(num, "a"), p(under, "b"), p(num, "c")),
+		TextOf(p(ParagraphStyle{List: Tasks}, "a"), p(under, "b")),
+		TextOf(p(item, "a"), p(ParagraphStyle{List: Numbers, Indent: 1}, "x"), p(ParagraphStyle{Indent: 2}, "y"), p(under, "b")),
+		TextOf(p(item, "a"), p(ParagraphStyle{Indent: 1, CodeBlock: true}, "x := 1"), p(ParagraphStyle{Indent: 1, CodeBlock: true}, "y")),
+		TextOf(p(item, "a"), p(ParagraphStyle{Indent: 1, Heading: 2}, "h")),
+		TextOf(p(ParagraphStyle{List: Bullets, Quote: true}, "a"), p(ParagraphStyle{Indent: 1, Quote: true}, "b")),
+		TextOf(p(num, "a"), p(ParagraphStyle{Indent: 1, Quote: true}, "q"), p(ParagraphStyle{Quote: true}, "r")),
+		TextOf(p(item, "a"), p(ParagraphStyle{List: Bullets, Indent: 1, Quote: true}, "b")),
+		TextOf(p(item, ""), p(ParagraphStyle{Indent: 1, CodeBlock: true}, "x")),
+		TextOf(p(item, ""), p(ParagraphStyle{List: Bullets, Indent: 1}, "x"), p(under, "b")),
+		TextOf(p(ParagraphStyle{List: Bullets, Indent: 1}, "x"), p(under, "b")),
+		TextOf(p(item, "a"), p(ParagraphStyle{Indent: 1, CodeBlock: true}, "x := 1"), p(ParagraphStyle{CodeBlock: true}, "y")),
+	} {
+		html := in.HTML()
+		if got := ParseHTML(html); dump(got) != dump(in) {
+			t.Errorf("%s reads\n%s want\n%s", html, dump(got), dump(in))
+		}
+	}
+	for html, want := range map[string]Text{
+		"<ol><li><p>a</p><p>b</p></li><li><p>c</p></li></ol>": TextOf(p(num, "a"), p(under, "b"), p(num, "c")),
+		"<ul><li>a<p>b</p></li><li>c</li></ul>":               TextOf(p(item, "a"), p(under, "b"), p(item, "c")),
+		"<ul><li><p>a</p><pre><code>x</code></pre></li></ul>": TextOf(p(item, "a"), p(ParagraphStyle{Indent: 1, CodeBlock: true}, "x")),
+		"<ul><li>a<ul><li>x</li></ul>tail</li></ul>":          TextOf(p(item, "a"), p(ParagraphStyle{List: Bullets, Indent: 1}, "x"), p(under, "tail")),
+		"<ul><li><ul><li>x</li></ul><p>tail</p></li></ul>":    TextOf(p(ParagraphStyle{List: Bullets, Indent: 1}, "x"), p(under, "tail")),
+		"<ul><li><p>a</p></li></ul><p>out</p>":                TextOf(p(item, "a"), p(ParagraphStyle{}, "out")),
+	} {
+		if got := ParseHTML(html); dump(got) != dump(want) {
+			t.Errorf("%s reads\n%s want\n%s", html, dump(got), dump(want))
+		}
+	}
+}
+
+// Clipboard JSON omits paragraph IDs, while saving the same document
+// keeps them. Encoding one representation must not change the others.
+func TestCopySelectionFormats(t *testing.T) {
+	att := &Attachment{Name: "icon", Width: 12, Height: 8}
+	src := TextOf(Paragraph{Style: ParagraphStyle{ID: "keep"}, Runs: []Run{
+		{Text: "中文\u2028next", Attributes: Attributes{Italic: true}},
+		{Text: "\uFFFC", Attributes: Attributes{Attachment: att}},
+	}}, Paragraph{})
+	before, err := src.MarshalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := clipboardData(src)
+	for format, want := range map[transfer.Format]string{transfer.HTML: src.HTML(), transfer.Text: src.PlainText()} {
+		got, err := data.Read(format)
+		if err != nil || string(got) != want {
+			t.Errorf("%s: got %q, %v, want %q", format, got, err, want)
+		}
+	}
+	raw, err := data.Read(Format)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var other Text
+	if err := other.UnmarshalJSON(raw); err != nil {
+		t.Fatal(err)
+	}
+	if other.ParagraphStyleAt(0).ID != "" || other.String() != src.String() {
+		t.Fatal("unexpected clipboard text or paragraph ID")
+	}
+	if same, ok := decodeClip(raw); !ok || same.AttributesAt(7).Attachment != att {
+		t.Fatal("lost the original attachment")
+	}
+	after, err := src.MarshalJSON()
+	if err != nil || string(after) != string(before) || src.ParagraphStyleAt(0).ID != "keep" {
+		t.Fatal("copy changed the source")
+	}
+}
+
+// Cutting across paragraph boundaries must preserve the clipboard
+// snapshot through undo, redo and subsequent changes to the source.
+func TestCutSelectionSnapshot(t *testing.T) {
+	src := TextOf(
+		Paragraph{Runs: []Run{{Text: "abc"}}},
+		Paragraph{Runs: []Run{{Text: "中\u2028文", Attributes: Attributes{Italic: true}}}},
+		Paragraph{Runs: []Run{{Text: "xyz"}}},
+	)
+	doc := NewDocument(src)
+	tt, _ := richTester(t, doc)
+	doc.SetSelection(1, src.Len()-1)
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyX)
+	if doc.Text().String() != "az" {
+		t.Fatal("unexpected cut result")
+	}
+	data := tt.ClipboardData()
+	doc.Undo()
+	if !doc.Text().Equal(src) {
+		t.Fatal("undo did not restore source")
+	}
+	doc.Redo()
+	if doc.Text().String() != "az" {
+		t.Fatal("redo did not restore cut")
+	}
+	doc.SetText(src.Format(0, src.Len(), func(a *Attributes) { a.Italic = false }))
+	raw, err := data.Read(Format)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := decodeClip(raw)
+	if !ok || got.String() != "bc\n中\u2028文\nxy" || !got.AttributesAt(3).Italic {
+		t.Fatalf("clipboard changed: %q", got.String())
+	}
+	if text, err := data.Read(transfer.Text); err != nil || string(text) != "bc\n中\n文\nxy" {
+		t.Fatalf("plain text %q: %v", text, err)
 	}
 }

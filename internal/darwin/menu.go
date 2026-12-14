@@ -3,10 +3,13 @@
 package darwin
 
 import (
+	"bytes"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ebitengine/purego/objc"
 
@@ -164,12 +167,30 @@ func registerMenuTarget() {
 	// NSMenu keeps key events in its tracking loop: it highlights the item
 	// itself, so the view follows the highlight from the menu's delegate
 	// whether the mouse or the keyboard moved it.
+	//
+	// It builds a tray's menu too, from the menu the app set last, as AppKit
+	// is about to show it (menuNeedsUpdate:), and frees its items once it
+	// closed (trayMenus).
 	classDef("MyGoMenuHighlight", "NSObject", nil, []objc.MethodDef{
+		method("menuNeedsUpdate:", func(self id, _ objc.SEL, menu id) {
+			if t := trayMenus[menu]; t != nil {
+				t.fillMenu()
+			}
+		}),
 		method("menu:willHighlightItem:", func(self id, _ objc.SEL, menu, item id) {
 			highlightKeepOpenViews(menu, item)
 		}),
 		method("menuDidClose:", func(self id, _ objc.SEL, menu id) {
 			highlightKeepOpenViews(menu, 0)
+			if t := trayMenus[menu]; t != nil {
+				// AppKit sends the chosen item's action after this.
+				fills := t.fills
+				t.b.post(func() {
+					if t.fills == fills { // it didn't open again
+						t.freeMenu()
+					}
+				})
+			}
 		}),
 	})
 	menuHighlightDelegate = send(send(class("MyGoMenuHighlight"), "alloc"), "init")
@@ -295,6 +316,12 @@ type menuMetrics struct {
 // buildMenu creates an autoreleased NSMenu.
 func (b *Backend) buildMenu(m *platform.Menu, title string, owner int) id {
 	menu := autorelease(send(send(class("NSMenu"), "alloc"), "initWithTitle:", uintptr(nsString(title))))
+	b.fillMenu(menu, m, owner)
+	return menu
+}
+
+// fillMenu adds the items of m to the empty menu.
+func (b *Backend) fillMenu(menu id, m *platform.Menu, owner int) {
 	send(menu, "setAutoenablesItems:", boolArg(slices.ContainsFunc(m.Items, validatesItem)))
 	badgeStart, badgeWidth := badgeColumn(m)
 	keepOpenStart, keepOpenWidth, keepOpenView, keepOpenLabelX := keepOpenMetrics(m)
@@ -303,10 +330,11 @@ func (b *Backend) buildMenu(m *platform.Menu, title string, owner int) id {
 		keepOpenStart: keepOpenStart, keepOpenWidth: keepOpenWidth,
 		keepOpenView: keepOpenView, keepOpenLabelX: keepOpenLabelX,
 	}
+	// NSMenu sizes itself from its titles, which a view replaces: without
+	// this, it cuts the right of the views off. A tray's menu, filled again
+	// at each opening, may have had views before.
+	msgSetFloat(menu, sel("setMinimumWidth:"), keepOpenView)
 	if keepOpenView > 0 {
-		// NSMenu sizes itself from its titles, which a view replaces: without
-		// this, it cuts the right of the views off.
-		msgSetFloat(menu, sel("setMinimumWidth:"), keepOpenView)
 		if menuHighlightDelegate != 0 {
 			send(menu, "setDelegate:", uintptr(menuHighlightDelegate))
 		}
@@ -322,8 +350,9 @@ func (b *Backend) buildMenu(m *platform.Menu, title string, owner int) id {
 		item := b.buildItem(it, owner, metrics)
 		send(menu, "addItem:", uintptr(item))
 		if it.Role == "zoomIn" {
-			// Also accept Cmd+= (no shift) like other macOS apps.
-			alt := b.buildItem(&platform.MenuItem{ID: it.ID, Label: it.Label, Role: it.Role, Accelerator: "CmdOrCtrl+=", Enabled: it.Enabled}, owner, menuMetrics{})
+			// Also accept Cmd+= (no shift) like other macOS apps, while the
+			// item keeps the shortcut of its role (zoomInTwinAccelerator).
+			alt := b.buildItem(&platform.MenuItem{ID: it.ID, Label: it.Label, Role: it.Role, Accelerator: zoomInTwinAccelerator(it.Accelerator), Enabled: it.Enabled}, owner, menuMetrics{})
 			send(alt, "setHidden:", 1)
 			if respondsTo(alt, "setAllowsKeyEquivalentWhenHidden:") {
 				send(alt, "setAllowsKeyEquivalentWhenHidden:", 1)
@@ -331,7 +360,17 @@ func (b *Backend) buildMenu(m *platform.Menu, title string, owner int) id {
 			send(menu, "addItem:", uintptr(alt))
 		}
 	}
-	return menu
+}
+
+// zoomInTwinAccelerator returns the shortcut of the hidden twin of a "Zoom
+// In" item of shortcut acc: Cmd+= while the item has Cmd+Plus, its role's
+// shortcut, and none once the app gives it another or none, which leaves
+// Cmd+= to the command the app gives it (#2620).
+func zoomInTwinAccelerator(acc string) string {
+	if key, mods := keyEquivalent(acc); key == "+" && mods == 1<<20 {
+		return "CmdOrCtrl+="
+	}
+	return ""
 }
 
 func (b *Backend) buildItem(it *platform.MenuItem, owner int, metrics menuMetrics) id {
@@ -356,9 +395,11 @@ func (b *Backend) buildItem(it *platform.MenuItem, owner int, metrics menuMetric
 		tab := badgeTabFor(it.BadgeAlign, metrics.keepOpenStart, metrics.keepOpenWidth)
 		view := buildKeepOpenView(it, metrics)
 		send(item, "setView:", uintptr(view))
-		// The view replaces the title, but NSMenu sizes the menu by it: it
-		// holds the same label, tab stop and badge, so the menu is wide
-		// enough for the view.
+		// The view replaces the title. NSMenu takes the menu's width from
+		// the views' minimum width rather than from this title: with the
+		// badge column made narrower, the menu followed although this tab
+		// stop still points at the old column. The title stays so anything
+		// that reads the menu's items still finds the label and badge.
 		setItemTitle(item, keepOpenItemTitle(it), itemBadge(it), tab, it.BadgeAlign)
 		updateKeepOpenView(view, it, tab)
 	} else {
@@ -460,9 +501,12 @@ func keepOpenItem(it *platform.MenuItem) bool {
 	return it.KeepOpen && it.Submenu == nil
 }
 
-// menuBadgeGap is the least space between the longest title of a menu and
-// its badges' left edge.
+// menuBadgeGap is the least space between a row's title and its badge.
 const menuBadgeGap = 24
+
+// keepOpenBadgeGap is the space between a title and a badge that has a
+// background: the box carries its own padding, so the text keeps the air.
+const keepOpenBadgeGap = 12
 
 // badgeColumn returns where the badges of m start and how wide their column
 // is: past the menu's longest title, and as wide as its widest badge. Zero
@@ -852,33 +896,58 @@ func keepOpenMetrics(m *platform.Menu) (start, badgeWidth, viewWidth, labelX flo
 	}
 	labelFont := menuFont()
 	hasBadge := false
-	var maxLabel, maxBadge float64
+	shared := false
+	var maxLabel, maxBadge, content float64
 	for _, it := range m.Items {
 		if !it.Visible || !it.KeepOpen || it.Submenu != nil || it.Type == platform.MenuItemSeparator {
 			continue
 		}
-		maxLabel = max(maxLabel, textWidth(keepOpenItemTitle(it), labelFont))
+		w := textWidth(keepOpenItemTitle(it), labelFont)
+		maxLabel = max(maxLabel, w)
 		if it.Badge != "" {
 			hasBadge = true
-			maxBadge = max(maxBadge, keepOpenBadgeWidth(itemBadge(it), it.BadgeShape))
+			bw := keepOpenBadgeWidth(itemBadge(it), it.BadgeShape)
+			maxBadge = max(maxBadge, bw)
+			if it.BadgeShape == "" || (it.BadgeAlign != platform.BadgeAlignRight && it.BadgeAlign != "") {
+				shared = true
+			}
+			w += keepOpenRowGap(it.BadgeShape) + bw
 		}
+		content = max(content, w)
 	}
 	start = maxLabel
 	if hasBadge {
 		start = maxLabel + menuBadgeGap
+		// A badge without a background shares one tabbed column after the
+		// longest label, so its menu needs that sum; a background badge is
+		// anchored to its row's right edge and needs only its own label and
+		// badge side by side — the longest name and the widest badge rarely
+		// share a row, and summing them gives every menu the difference.
+		if shared {
+			content = max(content, maxLabel+menuBadgeGap+maxBadge)
+		}
 	}
-	viewWidth = keepOpenViewWidth(labelX, start, maxBadge)
+	viewWidth = keepOpenViewWidth(labelX, content)
 	return start, maxBadge, viewWidth, labelX
 }
 
+// keepOpenRowGap is the space before a row's badge: a box brings its own
+// padding, a plain text badge does not.
+func keepOpenRowGap(shape platform.BadgeShape) float64 {
+	if shape != "" {
+		return keepOpenBadgeGap
+	}
+	return menuBadgeGap
+}
+
 // keepOpenViewWidth is the width of the views of a menu's KeepOpen items:
-// the label column, the badge column, and the space after the badges. The
-// menu sizes itself from it (setMinimumWidth) and the badges are anchored
-// to the view's right edge, so this space is all that separates a badge
-// from the row's end: 8pt is the room a menu row keeps at its trailing
-// edge, and the badge box carries its own padding on top of it.
-func keepOpenViewWidth(labelX, start, badgeWidth float64) float64 {
-	return max(labelX+menuKeepOpenMinRoom, labelX+start+badgeWidth+menuKeepOpenRight)
+// content, the widest row measured from the label column's left, plus the
+// room after a badge. The menu sizes itself from it (setMinimumWidth) and
+// the badges are anchored to the view's right edge, so that room is all
+// that separates a badge from the row's end: 8pt is what a menu row keeps
+// at its trailing edge, and the badge box carries its own padding on top.
+func keepOpenViewWidth(labelX, content float64) float64 {
+	return max(labelX+menuKeepOpenMinRoom, labelX+content+menuKeepOpenRight)
 }
 
 // retabKeepOpenMenu lays the views of the KeepOpen items of the menu that
@@ -898,8 +967,9 @@ func retabKeepOpenMenu(item id, label, badge string, align platform.BadgeAlignme
 	var rows []row
 	labelFont := menuFont()
 	labelX := float64(menuKeepOpenLabelX)
-	var maxLabel, maxBadge float64
+	var maxLabel, maxBadge, content float64
 	hasBadge := false
+	shared := false
 	for _, x := range arrayItems(send(menu, "itemArray")) {
 		view := send(x, "view")
 		if view == 0 || sendBool(x, "isHidden") {
@@ -921,17 +991,27 @@ func retabKeepOpenMenu(item id, label, badge string, align platform.BadgeAlignme
 			continue
 		}
 		rows = append(rows, row{view, l, b, a, style})
-		maxLabel = max(maxLabel, textWidth(l, labelFont))
+		w := textWidth(l, labelFont)
+		maxLabel = max(maxLabel, w)
 		if b != "" {
 			hasBadge = true
-			maxBadge = max(maxBadge, keepOpenBadgeWidth(b, style.shape))
+			bw := keepOpenBadgeWidth(b, style.shape)
+			maxBadge = max(maxBadge, bw)
+			if style.shape == "" || (a != platform.BadgeAlignRight && a != "") {
+				shared = true
+			}
+			w += keepOpenRowGap(style.shape) + bw
 		}
+		content = max(content, w)
 	}
 	start := maxLabel
 	if hasBadge {
 		start = maxLabel + menuBadgeGap
+		if shared {
+			content = max(content, maxLabel+menuBadgeGap+maxBadge)
+		}
 	}
-	width := keepOpenViewWidth(labelX, start, maxBadge)
+	width := keepOpenViewWidth(labelX, content)
 	msgSetFloat(menu, sel("setMinimumWidth:"), width)
 	for _, r := range rows {
 		layoutKeepOpenView(r.view, r.label, r.badge, start, maxBadge, width, labelX, r.align, r.style)
@@ -1019,11 +1099,26 @@ func buildKeepOpenView(it *platform.MenuItem, metrics menuMetrics) id {
 	return view
 }
 
+// keepOpenIconShown reports whether the row shows an icon: its presence
+// moves every label in the menu between two columns.
+func keepOpenIconShown(view id) bool {
+	icon := send(view, "viewWithTag:", menuViewIcon)
+	return icon != 0 && !sendBool(icon, "isHidden")
+}
+
 // updateKeepOpenView follows the state of it in the view of a KeepOpen item.
-func updateKeepOpenView(view id, it *platform.MenuItem, tab float64) {
+// It reports whether anything the row's layout depends on — its label, badge,
+// alignment or badge style — changed: a check mark or an enabled state does
+// not need the menu laid out again, and that layout is what an update costs.
+func updateKeepOpenView(view id, it *platform.MenuItem, tab float64) (relayout bool) {
+	wantLabel, wantBadge := keepOpenItemTitle(it), itemBadge(it)
+	oldLabel, oldBadge, _ := keepOpenTitle(view)
+	oldStyle := keepOpenBadges[view]
 	send(view, "setIdentifier:", uintptr(nsString(strconv.Itoa(it.ID))))
 	style := setKeepOpenBadge(view, it)
-	if label := send(view, "viewWithTag:", menuViewLabel); label != 0 {
+	// The style holds the alignment, so a changed alignment shows up here too.
+	relayout = oldLabel != wantLabel || oldBadge != wantBadge || oldStyle != style
+	if label := send(view, "viewWithTag:", menuViewLabel); label != 0 && relayout {
 		if style.shape != "" && itemBadge(it) != "" {
 			send(label, "setAttributedStringValue:", uintptr(menuTitle(keepOpenItemTitle(it), "", 0, it.BadgeAlign)))
 		} else {
@@ -1050,11 +1145,17 @@ func updateKeepOpenView(view id, it *platform.MenuItem, tab float64) {
 	}
 	msgSetFloat(view, sel("setAlphaValue:"), alpha)
 	setMenuViewColors(view)
+	return relayout
 }
 
 // layoutKeepOpenView places the label and badge of view in their columns
 // and makes room for width, the width the menu's views share.
 func layoutKeepOpenView(view id, label, badge string, start, badgeWidth, width, labelX float64, align platform.BadgeAlignment, style keepOpenBadgeStyle) {
+	if align == "" {
+		// The zero value is the documented default, right: the tab stops and
+		// the badge box already treat it so through their switch defaults.
+		align = platform.BadgeAlignRight
+	}
 	// A menu can be wider than its widest KeepOpen row, as a long item NSMenu
 	// draws itself sets the width; AppKit then widens the view to fill it.
 	// Lay out to the view's own width when that is wider, so the backdrop,
@@ -1070,11 +1171,25 @@ func layoutKeepOpenView(view id, label, badge string, start, badgeWidth, width, 
 		start = max(start, width-menuKeepOpenRight-badgeWidth-labelX)
 	}
 	background := style.shape != "" && badge != ""
+	// The box of a background badge, in the view's coordinates. A right
+	// aligned one pins to the row's right edge whatever the measured column
+	// says: the menu is as wide as the widest row's label and badge
+	// together, and the two widest rarely share a row. Left and center keep
+	// the shared column.
+	boxX, boxWidth := 0.0, 0.0
+	if background {
+		boxWidth = keepOpenBadgeWidth(badge, style.shape)
+		boxX = labelX + start + keepOpenBadgeOffset(align, badgeWidth, boxWidth)
+		if align == platform.BadgeAlignRight {
+			boxX = width - menuKeepOpenRight - boxWidth
+		}
+	}
 	if field := send(view, "viewWithTag:", menuViewLabel); field != 0 {
 		fieldWidth := width - labelX - 4
 		if background {
 			send(field, "setAttributedStringValue:", uintptr(menuTitle(label, "", 0, align)))
-			fieldWidth = max(start-4, 0)
+			// Up to this row's own box, never into another row's badge.
+			fieldWidth = max(boxX-labelX-4, 0)
 		} else {
 			tab := badgeTabFor(align, start, badgeWidth)
 			text := menuTitleStyled(label, badge, tab, align, menuBadgeStyle{fg: style.fg, hasFG: style.hasFG})
@@ -1087,9 +1202,8 @@ func layoutKeepOpenView(view id, label, badge string, start, badgeWidth, width, 
 	}
 	if field := send(view, "viewWithTag:", menuViewBadge); field != 0 {
 		if background {
-			boxWidth := keepOpenBadgeWidth(badge, style.shape)
 			msgSetRect(field, sel("setFrame:"), NSRect{
-				Origin: NSPoint{X: labelX + start + keepOpenBadgeOffset(align, badgeWidth, boxWidth),
+				Origin: NSPoint{X: boxX,
 					Y: (menuKeepOpenHeight - menuBadgeHeight) / 2},
 				Size: NSSize{Width: boxWidth, Height: menuBadgeHeight},
 			})
@@ -1278,12 +1392,20 @@ func iconImage(ic *platform.MenuIcon) id {
 }
 
 func (b *Backend) UpdateMenuItem(it *platform.MenuItem) {
+	// A tray's menu is built from the menu kept as it opens.
+	for _, t := range b.trays {
+		t.menu.Apply(it)
+	}
 	withPool(func() {
 		key, mods := keyEquivalent(it.Accelerator)
 		for _, n := range itemsByID[it.ID] {
-			// The hidden Cmd+= twin of "Zoom In" only follows the enabled state.
+			// The hidden Cmd+= twin of "Zoom In" follows the enabled state,
+			// and has Cmd+= only while the item has its role's shortcut.
 			if it.Role == "zoomIn" && sendBool(n.item, "isHidden") && respondsTo(n.item, "allowsKeyEquivalentWhenHidden") &&
 				sendBool(n.item, "allowsKeyEquivalentWhenHidden") {
+				twinKey, twinMods := keyEquivalent(zoomInTwinAccelerator(it.Accelerator))
+				send(n.item, "setKeyEquivalent:", uintptr(nsString(twinKey)))
+				send(n.item, "setKeyEquivalentModifierMask:", uintptr(twinMods))
 				send(n.item, "setEnabled:", boolArg(it.Enabled))
 				continue
 			}
@@ -1296,6 +1418,7 @@ func (b *Backend) UpdateMenuItem(it *platform.MenuItem) {
 				send(n.item, "setKeyEquivalentModifierMask:", uintptr(mods))
 				view = send(n.item, "view")
 			}
+			hiddenBefore := sendBool(n.item, "isHidden")
 			applyItemState(n.item, it)
 			if it.Type != platform.MenuItemSeparator {
 				setMenuBadgeStyle(n.item, it)
@@ -1303,8 +1426,14 @@ func (b *Backend) UpdateMenuItem(it *platform.MenuItem) {
 			switch {
 			case it.Type == platform.MenuItemSeparator:
 			case view != 0:
-				updateKeepOpenView(view, it, 0)
-				retabKeepOpenMenu(n.item, keepOpenItemTitle(it), itemBadge(it), it.BadgeAlign)
+				// Hiding a row changes the menu's widest label and badge, and
+				// the first icon or the last one moves every label between two
+				// columns, so both need the menu laid out again.
+				iconBefore := keepOpenIconShown(view)
+				changed := updateKeepOpenView(view, it, 0)
+				if changed || iconBefore != keepOpenIconShown(view) || hiddenBefore != sendBool(n.item, "isHidden") {
+					retabKeepOpenMenu(n.item, keepOpenItemTitle(it), itemBadge(it), it.BadgeAlign)
+				}
 			default:
 				// The menu's widest title and badge may be this item's now.
 				retabMenu(n.item, itemTitle(it), itemBadge(it), it.BadgeAlign)
@@ -1384,7 +1513,15 @@ func keyEquivalent(acc string) (string, uint) {
 	if a.Has(accelerator.Shift) {
 		mods |= 1 << 17
 	}
-	if len(a.Key) == 1 {
+	// A character key is one code point, of one byte or more ("é").
+	if utf8.RuneCountInString(a.Key) == 1 {
+		// AppKit matches a lower case letter with Shift in the mask to the
+		// press without Shift too: Command-W would choose an item of
+		// Shift-Command-W. The upper case letter, as Shift types it, matches
+		// the shifted press alone.
+		if r, _ := utf8.DecodeRuneInString(a.Key); a.Has(accelerator.Shift) && unicode.IsLower(r) {
+			return string(unicode.ToUpper(r)), mods
+		}
 		return a.Key, mods
 	}
 	named := map[string]rune{
@@ -1413,10 +1550,37 @@ type tray struct {
 	item   id
 	button id
 	owner  int
+	// menu is the menu the app set (SetMenu), kept up to date
+	// (UpdateMenuItem), and nsMenu the status item's NSMenu, which has items
+	// only while it shows: menuNeedsUpdate: builds them from menu, and they
+	// are freed once it closed, as Windows builds a tray's menu as it opens.
+	// A menu that doesn't show costs nothing to set or update. fills counts
+	// the times it was built.
+	menu   *platform.Menu
+	nsMenu id
+	fills  int
+	// autosave is the item's autosave name (SetID), under which macOS
+	// keeps its place in the menu bar.
+	autosave string
 	// dark is the menu bar's appearance, as last told.
 	dark bool
+	// visible is whether the status item is currently shown, as last told.
+	visible bool
 	// mono draws the title in the monospaced font (SetTitleMonospaced).
 	mono bool
+	// image, title, tip and a11y are what the button shows, the setters
+	// doing nothing when given them again: apps refresh them on a timer.
+	image             []byte
+	template, imageOK bool
+	imageW, imageH    int
+	title, tip        string
+	titleOK, tipOK    bool
+	a11yLabel         string
+	a11yOK            bool
+	// dropView is the NSView subview accepting file drops while enabled.
+	dropView  id
+	fileDrop  bool
+	fileHover bool
 	// clicked is where on screen the copy of the item that the user last
 	// clicked is, and of the frame the item's window had then. macOS 26
 	// shows a menu bar item on each display from one window, which is on
@@ -1453,41 +1617,56 @@ func registerTrayTarget() {
 				t.h.Clicked()
 			}
 		}),
-		// The menu bar under the button turned dark or light: with the
-		// system's appearance, or the wallpaper under a translucent menu
-		// bar.
+		// KVO for tray icons: effectiveAppearance on the button (menu bar
+		// dark/light) and visible on the status item (⌘-drag removal or
+		// SetVisible).
 		method("observeValueForKeyPath:ofObject:change:context:", func(self id, _ objc.SEL, keyPath, object, change id, ctx uintptr) {
-			t := theBackend.trays[object]
-			if t == nil {
+			if t := theBackend.trays[object]; t != nil {
+				if dark := t.Dark(); dark != t.dark {
+					t.dark = dark
+					t.h.AppearanceChanged()
+				}
 				return
 			}
-			if dark := t.Dark(); dark != t.dark {
-				t.dark = dark
-				t.h.AppearanceChanged()
+			if t := theBackend.trayItems[object]; t != nil {
+				if visible := t.Visible(); visible != t.visible {
+					t.visible = visible
+					t.h.VisibleChanged(visible)
+				}
 			}
 		}),
 	})
 }
 
-var trayTarget id
+var (
+	trayTarget id
+	// trayMenus is the trays by the NSMenu of their status item.
+	trayMenus = map[id]*tray{}
+)
 
-func (b *Backend) NewTray(_ string, h platform.TrayHandler) (platform.Tray, error) {
+func (b *Backend) NewTray(name string, h platform.TrayHandler) (platform.Tray, error) {
 	if trayTarget == 0 {
 		trayTarget = alloc("MyGoTrayTarget")
 	}
-	t := &tray{b: b, h: h, owner: newOwner()}
+	t := &tray{b: b, h: h, owner: newOwner(), autosave: name}
 	withPool(func() {
 		bar := send(class("NSStatusBar"), "systemStatusBar")
 		t.item = retain(msgFloatID(bar, sel("statusItemWithLength:"), -1)) // NSVariableStatusItemLength
+		if name != "" {
+			send(t.item, "setAutosaveName:", uintptr(nsString(name)))
+		}
 		t.button = send(t.item, "button")
 		send(t.button, "setTarget:", uintptr(trayTarget))
 		send(t.button, "setAction:", uintptr(sel("mygoTrayClicked:")))
 		send(t.button, "sendActionOn:", 1<<2|1<<4) // left and right mouse up
 		t.setTitleFont()
 		send(t.button, "addObserver:forKeyPath:options:context:", uintptr(trayTarget), uintptr(nsString("effectiveAppearance")), 0, 0)
+		send(t.item, "addObserver:forKeyPath:options:context:", uintptr(trayTarget), uintptr(nsString("visible")), 0, 0)
 	})
 	b.trays[t.button] = t
+	b.trayItems[t.item] = t
 	t.dark = t.Dark()
+	t.visible = t.Visible()
 	return t, nil
 }
 
@@ -1509,27 +1688,98 @@ func (t *tray) Dark() bool {
 
 // SetID gives the status item an autosave name: macOS keeps under it where
 // the user dragged the item with ⌘, and puts it there as it is made again.
-func (t *tray) SetID(id string) {
-	withPool(func() { send(t.item, "setAutosaveName:", uintptr(nsString(id))) })
+func (t *tray) SetID(name string) {
+	t.autosave = name
+	withPool(func() { send(t.item, "setAutosaveName:", uintptr(nsString(name))) })
+	t.visible = t.Visible()
+}
+
+const nsStatusItemBehaviorRemovalAllowed uintptr = 1 << 1
+
+// SetRemovable allows the user to remove the status item by dragging it out
+// of the menu bar while holding ⌘ (NSStatusItemBehaviorRemovalAllowed).
+func (t *tray) SetRemovable(on bool) {
+	if t.item == 0 {
+		return
+	}
+	withPool(func() {
+		behavior := uintptr(send(t.item, "behavior"))
+		if on {
+			behavior |= nsStatusItemBehaviorRemovalAllowed
+		} else {
+			behavior &^= nsStatusItemBehaviorRemovalAllowed
+		}
+		send(t.item, "setBehavior:", behavior)
+	})
+}
+
+func (t *tray) Visible() bool {
+	if t.item == 0 {
+		return false
+	}
+	return sendBool(t.item, "isVisible")
+}
+
+func (t *tray) SetVisible(visible bool) {
+	if t.item == 0 {
+		return
+	}
+	withPool(func() { send(t.item, "setVisible:", boolArg(visible)) })
 }
 
 func (t *tray) SetImage(png []byte, template bool) error {
+	return t.setImage(png, template, 0, 0)
+}
+
+func (t *tray) SetImageSize(png []byte, template bool, width, height int) error {
+	return t.setImage(png, template, width, height)
+}
+
+func (t *tray) setImage(png []byte, template bool, width, height int) error {
+	if t.imageOK && t.template == template && t.imageW == width && t.imageH == height && bytes.Equal(t.image, png) {
+		return nil
+	}
 	var err error
 	withPool(func() {
+		if len(png) == 0 && width > 0 && height > 0 {
+			send(t.button, "setImage:", 0)
+			return
+		}
 		img := autorelease(send(send(class("NSImage"), "alloc"), "initWithData:", uintptr(nsData(png))))
 		if img == 0 {
 			err = errInvalidImage
 			return
 		}
-		// Menu bar icons are 18 points tall.
-		size := msgSize(img, sel("size"))
-		if size.Height > 0 {
-			msgSetSize(img, sel("setSize:"), NSSize{size.Width * 18 / size.Height, 18})
+		if width > 0 && height > 0 {
+			msgSetSize(img, sel("setSize:"), NSSize{float64(width), float64(height)})
+		} else {
+			// Menu bar icons are 18 points tall.
+			size := msgSize(img, sel("size"))
+			if size.Height > 0 {
+				msgSetSize(img, sel("setSize:"), NSSize{size.Width * 18 / size.Height, 18})
+			}
 		}
 		send(img, "setTemplate:", boolArg(template))
 		send(t.button, "setImage:", uintptr(img))
 	})
+	t.image, t.template, t.imageW, t.imageH, t.imageOK = bytes.Clone(png), template, width, height, err == nil
 	return err
+}
+
+func (t *tray) SetAccessibilityLabel(label string) {
+	if t.a11yOK && t.a11yLabel == label {
+		return
+	}
+	t.a11yLabel, t.a11yOK = label, true
+	withPool(func() { send(t.button, "setAccessibilityLabel:", uintptr(nsString(label))) })
+}
+
+// SetFileDropEnabled delegates to tray_drop.go once LinkTrayFileDrop links it,
+// keeping file drop code out of apps that never enable tray drops.
+func (t *tray) SetFileDropEnabled(enabled bool) {
+	if setTrayFileDrop != nil {
+		setTrayFileDrop(t, enabled)
+	}
 }
 
 func (t *tray) SetTitle(title string) {
@@ -1538,13 +1788,20 @@ func (t *tray) SetTitle(title string) {
 	if t.mono {
 		title = strings.ReplaceAll(title, "\u2007", " ")
 	}
+	if t.titleOK && t.title == title {
+		return
+	}
+	t.title, t.titleOK = title, true
 	withPool(func() { send(t.button, "setTitle:", uintptr(nsString(title))) })
 }
 
 // SetTitleMonospaced draws the titles set from here on in the system's
 // monospaced font, or in its font again.
 func (t *tray) SetTitleMonospaced(on bool) {
-	t.mono = on
+	if on == t.mono {
+		return
+	}
+	t.mono, t.titleOK = on, false
 	withPool(t.setTitleFont)
 }
 
@@ -1567,18 +1824,56 @@ func (t *tray) setTitleFont() {
 }
 
 func (t *tray) SetToolTip(tip string) {
+	if t.tipOK && t.tip == tip {
+		return
+	}
+	t.tip, t.tipOK = tip, true
 	withPool(func() { send(t.button, "setToolTip:", uintptr(nsString(tip))) })
 }
 
+// SetMenu keeps the menu to build as it opens. A menu that shows keeps
+// its items until it closes: an item's handler, which may set the menu,
+// runs while its view handles the click (KeepOpen).
 func (t *tray) SetMenu(m *platform.Menu) {
-	withPool(func() {
-		dropOwner(t.owner)
-		if m == nil {
+	t.menu = m
+	switch {
+	case m == nil && t.nsMenu != 0:
+		withPool(func() {
 			send(t.item, "setMenu:", 0)
-			return
+			t.freeMenu()
+		})
+		delete(trayMenus, t.nsMenu)
+		release(t.nsMenu)
+		t.nsMenu = 0
+	case m != nil && t.nsMenu == 0:
+		withPool(func() {
+			t.nsMenu = send(send(class("NSMenu"), "alloc"), "initWithTitle:", uintptr(nsString("")))
+			send(t.nsMenu, "setDelegate:", uintptr(menuHighlightDelegate))
+			send(t.item, "setMenu:", uintptr(t.nsMenu))
+		})
+		trayMenus[t.nsMenu] = t
+	}
+}
+
+// fillMenu gives the status item's menu the items of the menu kept, as
+// AppKit is about to show it.
+func (t *tray) fillMenu() {
+	t.fills++
+	withPool(func() {
+		t.freeMenu()
+		if t.menu != nil {
+			t.b.fillMenu(t.nsMenu, t.menu, t.owner)
 		}
-		send(t.item, "setMenu:", uintptr(t.b.buildMenu(m, "", t.owner)))
 	})
+}
+
+// freeMenu removes the items of the status item's menu.
+func (t *tray) freeMenu() {
+	if t.nsMenu == 0 {
+		return
+	}
+	dropOwner(t.owner)
+	send(t.nsMenu, "removeAllItems")
 }
 
 // SetActivatable does nothing: AppKit reports its clicks itself.
@@ -1614,8 +1909,7 @@ func (t *tray) Bounds() platform.Rect {
 }
 
 // noteClick keeps where on screen the copy of the item that the click ev was
-// on is: the pointer's place, less the click's place in the item's window,
-// which the copies share. An event in another window, which an action that no
+// on is (clickedItem). An event in another window, which an action that no
 // click sent leaves current, changes nothing.
 func (t *tray) noteClick(ev id) {
 	win := send(t.button, "window")
@@ -1623,8 +1917,21 @@ func (t *tray) noteClick(ev id) {
 		return
 	}
 	of := msgRect(win, sel("frame"))
-	t.clicked = clickedCopy(msgPoint(class("NSEvent"), sel("mouseLocation")), msgPoint(ev, sel("locationInWindow")), of.Size)
+	t.clicked = clickedItem(of, msgPoint(class("NSEvent"), sel("mouseLocation")), msgPoint(ev, sel("locationInWindow")))
 	t.of = of
+}
+
+// clickedItem is the frame on screen of the item a click hit, the pointer at
+// at and the click in at its window: the window's own, when the pointer is in
+// it, and else the copy's (clickedCopy). The click's place in the window
+// can't be trusted there: on macOS 26 and 27 it is the item's middle
+// wherever the click landed, which would move the item by as much as the
+// click was off it.
+func clickedItem(window NSRect, at, in NSPoint) NSRect {
+	if inRect(at, window) {
+		return window
+	}
+	return clickedCopy(at, in, window.Size)
 }
 
 // clickedCopy is the frame on screen of the copy of a menu bar item of size
@@ -1659,10 +1966,53 @@ func (t *tray) Destroy() {
 	if t.item == 0 {
 		return
 	}
+	if t.dropView != 0 && destroyTrayFileDrop != nil {
+		destroyTrayFileDrop(t)
+	}
 	delete(t.b.trays, t.button)
-	send(t.button, "removeObserver:forKeyPath:", uintptr(trayTarget), uintptr(nsString("effectiveAppearance")))
-	dropOwner(t.owner)
-	send(send(class("NSStatusBar"), "systemStatusBar"), "removeStatusItem:", uintptr(t.item))
-	release(t.item)
+	delete(t.b.trayItems, t.item)
+	// Removing a status item deletes the place the user dragged it to with
+	// ⌘ ("NSStatusItem Preferred Position <name>" in the app's defaults)
+	// and its visibility ("NSStatusItem Visible <name>" / "NSStatusItem
+	// VisibleCC <name>" on macOS 26+), and freeing it deletes them again:
+	// an app that removes its icon as it quits would find it back at the
+	// left or visible again. Keep them and put them back once the item is
+	// gone.
+	type savedDefault struct{ key, val id }
+	var saved []savedDefault
+	withPool(func() {
+		if t.autosave != "" {
+			defaults := send(class("NSUserDefaults"), "standardUserDefaults")
+			for _, prefix := range []string{
+				"NSStatusItem Preferred Position ",
+				"NSStatusItem Visible ",
+				"NSStatusItem VisibleCC ",
+			} {
+				k := nsString(prefix + t.autosave)
+				if v := send(defaults, "objectForKey:", uintptr(k)); v != 0 {
+					saved = append(saved, savedDefault{retain(k), retain(v)})
+				}
+			}
+		}
+		send(t.button, "removeObserver:forKeyPath:", uintptr(trayTarget), uintptr(nsString("effectiveAppearance")))
+		send(t.item, "removeObserver:forKeyPath:", uintptr(trayTarget), uintptr(nsString("visible")))
+		t.SetMenu(nil)
+		dropOwner(t.owner)
+		send(send(class("NSStatusBar"), "systemStatusBar"), "removeStatusItem:", uintptr(t.item))
+		release(t.item)
+	})
 	t.item = 0
+	t.button = 0
+	if len(saved) > 0 {
+		withPool(func() {
+			defaults := send(class("NSUserDefaults"), "standardUserDefaults")
+			for _, s := range saved {
+				send(defaults, "setObject:forKey:", uintptr(s.val), uintptr(s.key))
+			}
+		})
+		for _, s := range saved {
+			release(s.val)
+			release(s.key)
+		}
+	}
 }

@@ -13,7 +13,10 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -29,7 +32,6 @@ import android.widget.FrameLayout
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
-import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.util.concurrent.CountDownLatch
@@ -38,14 +40,107 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 class WebWindow(context: Context, c: CreateWindowCall) : HostWindow(context, c.id) {
-    private val frame = FrameLayout(context)
+    private val scrollToContainer = c.scrollToContainer && c.parent != 0L
+    private val frame: FrameLayout = object : FrameLayout(context) {
+        private val slop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+        private val longPressMs = ViewConfiguration.getLongPressTimeout().toLong()
+        private var forwarding = false
+        private var rejected = false
+        private var downSent = false
+        private var downX = 0f
+        private var downY = 0f
+        private var downTime = 0L
+
+        private fun cancelHolder(e: MotionEvent) {
+            if (!downSent) return
+            downSent = false
+            val cancel = MotionEvent.obtain(e)
+            cancel.action = MotionEvent.ACTION_CANCEL
+            holder?.forwardTouch(cancel, this)
+            cancel.recycle()
+        }
+
+        override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+            if (!scrollToContainer || holder == null) return super.dispatchTouchEvent(e)
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    forwarding = false
+                    rejected = false
+                    downX = e.x
+                    downY = e.y
+                    downTime = e.eventTime
+                    downSent = true
+                    holder?.forwardTouch(e, this)
+                    return super.dispatchTouchEvent(e)
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    cancelHolder(e)
+                    forwarding = false
+                    rejected = true
+                    return super.dispatchTouchEvent(e)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (forwarding) {
+                        holder?.forwardTouch(e, this)
+                        return true
+                    }
+                    if (!rejected && downSent) {
+                        if (e.eventTime - downTime > longPressMs) {
+                            cancelHolder(e)
+                            rejected = true
+                            return super.dispatchTouchEvent(e)
+                        }
+                        val adx = kotlin.math.abs(e.x - downX)
+                        val ady = kotlin.math.abs(e.y - downY)
+                        if (adx >= slop || ady >= slop) {
+                            if (adx > ady * 1.15f) {
+                                cancelHolder(e)
+                                rejected = true
+                                return super.dispatchTouchEvent(e)
+                            }
+                            forwarding = true
+                            val cancel = MotionEvent.obtain(e)
+                            cancel.action = MotionEvent.ACTION_CANCEL
+                            super.dispatchTouchEvent(cancel)
+                            cancel.recycle()
+                            holder?.forwardTouch(e, this)
+                            return true
+                        }
+                    }
+                    return super.dispatchTouchEvent(e)
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (forwarding && downSent) {
+                        downSent = false
+                        forwarding = false
+                        holder?.forwardTouch(e, this)
+                        return true
+                    }
+                    cancelHolder(e)
+                    return super.dispatchTouchEvent(e)
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    cancelHolder(e)
+                    forwarding = false
+                    rejected = false
+                    return super.dispatchTouchEvent(e)
+                }
+            }
+            return super.dispatchTouchEvent(e)
+        }
+    }
     override val view: View get() = frame
     val web = WebView(context)
+    /** Whether the page slows down while it can't be seen: not with ThrottlingOff. */
+    val throttles = !c.noBackgroundThrottling
     private val schemes = c.schemes.toSet()
     private var scripts = ArrayList<ScriptHandler>()
     private var defaultUA = ""
     private var suffix = c.userAgentSuffix
     private val ui = Handler(Looper.getMainLooper())
+    /** Whether the web view showed a page, which it keeps in a new Activity. */
+    var pageShown = false
+        private set
 
     init {
         val s = web.settings
@@ -74,6 +169,17 @@ class WebWindow(context: Context, c: CreateWindowCall) : HostWindow(context, c.i
             android.content.res.Configuration.UI_MODE_NIGHT_YES
         fill = if (dark) 0xFF121212.toInt() else android.graphics.Color.WHITE
         frame.addView(web, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        if (scrollToContainer) {
+            web.isVerticalScrollBarEnabled = false
+            web.overScrollMode = View.OVER_SCROLL_NEVER
+            web.setOnGenericMotionListener { v, e ->
+                if (e.isFromSource(InputDevice.SOURCE_CLASS_POINTER) && e.actionMasked == MotionEvent.ACTION_SCROLL) {
+                    holder?.forwardScroll(e, v) == true
+                } else {
+                    false
+                }
+            }
+        }
     }
 
     /** Lays the page out inside the system's bars and above the keyboard. */
@@ -119,11 +225,20 @@ class WebWindow(context: Context, c: CreateWindowCall) : HostWindow(context, c.i
         web.loadDataWithBaseURL(base.ifEmpty { null }, html, "text/html", "utf-8", null)
     }
 
+    // The body is compiled as part of the script evaluateJavascript runs, which the page's Content Security
+    // Policy does not govern; an AsyncFunction made from a string in the page is eval, which a policy without
+    // 'unsafe-eval' refuses. Its function sits at the top level of the script: the code sees the page's globals
+    // and none of the names in here. A script that does not compile runs nothing and answers null. Once the body
+    // has started the script answers 1 whatever the page made of then and mygoAndroid, so that a compile error,
+    // after which Eval runs the code again as statements, is never reported for code that ran.
     fun callAsync(req: Long, body: String) {
-        val js = "(function(){var r=$req;try{var F=Object.getPrototypeOf(async function(){}).constructor;" +
-            "new F(${JSONObject.quote(body)})().then(function(v){mygoAndroid.asyncResult(r,String(v),'')}," +
-            "function(e){mygoAndroid.asyncResult(r,'',String(e&&e.message||e))})}catch(e){mygoAndroid.asyncResult(r,'',String(e&&e.message||e))}})()"
-        web.evaluateJavascript(js, null)
+        val js = "(function(p,r){try{p.then(function(v){mygoAndroid.asyncResult(r,String(v),'')}," +
+            "function(e){mygoAndroid.asyncResult(r,'',String(e&&e.message||e))})}" +
+            "catch(e){try{mygoAndroid.asyncResult(r,'',String(e&&e.message||e))}catch(e){}}return 1})" +
+            "((async function(){\n$body\n})(),$req)"
+        web.evaluateJavascript(js) { v ->
+            if (v != "1") Go.send(Event.asyncResult(req, "", "SyntaxError: the script does not compile"))
+        }
     }
 
     fun capture(req: Long) {
@@ -162,8 +277,12 @@ class WebWindow(context: Context, c: CreateWindowCall) : HostWindow(context, c.i
         @JavascriptInterface
         fun postMessage(text: String) = Go.send(Event.message(w.id, text))
 
+        // Only the callback of evaluateJavascript, which the page cannot call, says that a script does not
+        // compile: an error the page reports never starts with SyntaxError, which has Eval run the code again.
         @JavascriptInterface
-        fun asyncResult(req: Long, result: String, error: String) = Go.send(Event.asyncResult(req, result, error))
+        fun asyncResult(req: Long, result: String, error: String) {
+            Go.send(Event.asyncResult(req, result, if (error.startsWith("SyntaxError")) "Uncaught $error" else error))
+        }
 
         /** The body of a request to the app's schemes, which Android does not give shouldInterceptRequest. */
         @JavascriptInterface
@@ -196,6 +315,7 @@ class WebWindow(context: Context, c: CreateWindowCall) : HostWindow(context, c.i
         }
 
         override fun onPageCommitVisible(view: WebView, url: String) {
+            pageShown = true
             HostImpl.drew = true
         }
 
@@ -431,6 +551,14 @@ object Schemes {
         val charset = Regex("charset=([^;]+)", RegexOption.IGNORE_CASE).find(type)?.groupValues?.get(1)?.trim()
         // A WebResourceResponse takes no redirect.
         val status = if (p.status in 300..399) 200 else p.status
+        // The web view answers a Range itself, skipping the body to the range's first byte: a partial body
+        // Go gave (206, as http.ServeContent's) already starts there, so those bytes are skipped for free.
+        if (status == 206) {
+            val range = p.header.entries.firstOrNull { it.key.equals("Content-Range", true) }?.value
+            Regex("""^\s*bytes\s+(\d+)-""", RegexOption.IGNORE_CASE).find(range ?: "")?.let {
+                p.body.before = it.groupValues[1].toLongOrNull() ?: 0
+            }
+        }
         return WebResourceResponse(mime, charset, status, reason(status), p.header, p.body)
     }
 
@@ -471,6 +599,20 @@ object Schemes {
         private var cur = ByteArray(0)
         private var at = 0
         private var done = false
+
+        /** The bytes of the resource before the body (a partial one's), which skip passes without reading. */
+        @Volatile
+        var before = 0L
+
+        override fun skip(n: Long): Long {
+            if (n <= 0) return 0
+            if (before > 0) {
+                val k = minOf(n, before)
+                before -= k
+                return k
+            }
+            return super.skip(n)
+        }
 
         private fun fill(): Boolean {
             while (at >= cur.size) {

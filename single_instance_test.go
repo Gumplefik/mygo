@@ -4,14 +4,15 @@ package mygo
 
 import (
 	"bufio"
-	"encoding/json/v2"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -24,9 +25,13 @@ import (
 // RequestSingleInstanceLock did; MYGO_TEST_INSTANCE_MODE keeps it running
 // until its standard input ends: "hold" as it is, "quit" after its quit
 // (OnQuit), "child" with a process it started (MYGO_TEST_INSTANCE_CHILD),
-// which reads the same input.
+// which reads the same input. MYGO_TEST_INSTANCE_PHONE=1 makes it an
+// instance on a system that runs one instance of an app itself.
 func singleInstanceTestHelper(helper *fake.Backend) {
 	mode := os.Getenv("MYGO_TEST_INSTANCE_MODE")
+	if os.Getenv("MYGO_TEST_INSTANCE_PHONE") == "1" {
+		singleInstanceBySystem = true
+	}
 	if os.Getenv("MYGO_TEST_INSTANCE_WAIT") == "1" {
 		singleInstanceWait = wait.Guard
 		singleInstanceWaiting = func() { fmt.Println("waiting") }
@@ -130,13 +135,38 @@ func (p *testInstance) exit(t *testing.T) {
 // testInstancePaths returns the socket and the lock file of the app
 // named name, which the test removes when it ends.
 func testInstancePaths(t *testing.T, name string) (socket, lock string) {
-	socket = singleInstanceSocket(singleInstanceKey(name))
+	t.Helper()
+	socket, _, err := singleInstanceSocket(singleInstanceKey(name))
+	if err != nil {
+		t.Fatal(err)
+	}
 	lock = singleInstanceLockPath(socket)
 	t.Cleanup(func() {
 		_ = os.Remove(socket)
 		_ = os.Remove(lock)
 	})
 	return socket, lock
+}
+
+// shortTempDir returns a folder the test removes when it ends, short
+// enough for a socket path in it, which t.TempDir may not be.
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp(shortTempParent(), "mygo-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+// shortTempParent is where shortTempDir makes its folders: /tmp on Unix,
+// whose temporary folder can be long, as macOS's is.
+func shortTempParent() string {
+	if runtime.GOOS == "windows" {
+		return ""
+	}
+	return "/tmp"
 }
 
 // lockHeld reports whether another holds the lock file at path.
@@ -257,14 +287,10 @@ func TestSingleInstanceWaitsForListener(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := io.ReadAll(conn)
+	msg, err := readSecondInstance(conn)
 	conn.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var msg secondInstanceMessage
-	if err := json.Unmarshal(data, &msg); err != nil || msg.WorkingDir == "" {
-		t.Fatalf("handed over %q: %v", data, err)
+	if err != nil || msg.WorkingDir == "" {
+		t.Fatalf("handed over %+v: %v", msg, err)
 	}
 	next.expect(t, "forwarded")
 	next.exit(t)
@@ -295,4 +321,124 @@ func TestSingleInstanceReleasedOnExit(t *testing.T) {
 	// Windows releases the locks of a process that ended soon after.
 	wait.Until(t, "the lock to be released", func() bool { return !lockHeld(t, lock) })
 	first.in.Close()
+}
+
+// TestReadSecondInstanceWithoutEOF checks that the first instance takes a
+// later one's message, and answers it, without waiting for the end of the
+// connection, which Windows sometimes never reports.
+func TestReadSecondInstanceWithoutEOF(t *testing.T) {
+	first, next := net.Pipe()
+	defer first.Close()
+	defer next.Close()
+	read := make(chan secondInstanceMessage, 1)
+	go func() {
+		msg, err := readSecondInstance(first)
+		if err != nil {
+			t.Error(err)
+		}
+		read <- msg
+	}()
+	// The connection stays open, as when its end is never reported.
+	if _, err := next.Write([]byte(`{"args":["--open","a.txt"],"workingDir":"/work"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var ack [1]byte
+	if _, err := next.Read(ack[:]); err != nil {
+		t.Fatalf("no answer: %v", err)
+	}
+	msg := wait.For(t, "the message to be read", read)
+	if !slices.Equal(msg.Args, []string{"--open", "a.txt"}) || msg.WorkingDir != "/work" {
+		t.Errorf("read %+v", msg)
+	}
+}
+
+// TestSingleInstanceOnPhone checks that where the system runs one
+// instance of an app (Android, iOS), every instance runs as the first and
+// takes no lock and no socket, although a private folder is at hand.
+func TestSingleInstanceOnPhone(t *testing.T) {
+	runtimeDir := shortTempDir(t)
+	name := "MyGoTest-" + t.Name()
+	env := []string{"XDG_RUNTIME_DIR=" + runtimeDir, "MYGO_TEST_INSTANCE_PHONE=1"}
+	first := startInstance(t, name, "hold", env...)
+	first.expect(t, "locked")
+	second := startInstance(t, name, "hold", env...)
+	second.expect(t, "locked")
+	if entries, err := os.ReadDir(runtimeDir); err != nil || len(entries) != 0 {
+		t.Errorf("XDG_RUNTIME_DIR holds %v: %v", entries, err)
+	}
+	second.exit(t)
+	first.exit(t)
+}
+
+func TestSingleInstanceBeforeReady(t *testing.T) {
+	if !App.RequestSingleInstanceLock() {
+		t.Fatal("first instance did not acquire ownership")
+	}
+	dir := t.TempDir()
+	// Extensions no kind of documents opens: the documents of earlier
+	// tests, which stay registered, would open a .txt in a window of
+	// their own, after this test, which a later one could take for its.
+	packaged, registered := filepath.Join(dir, "forwarded.fwd"), filepath.Join(dir, "forwarded.NOTE")
+	for _, file := range []string{packaged, registered} {
+		if err := os.WriteFile(file, []byte("ok"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := make(chan string, 4)
+	defer App.OnSecondInstance(func([]string, string) { got <- "activation" })()
+	defer App.OnOpenFile(func(path string) { got <- path })()
+	defer App.OnOpenURL(func(raw string) { got <- raw })()
+	var savedExt, savedSchemes string
+	onMain(func() {
+		savedExt, savedSchemes = packageFileExtensions, packageURLSchemes
+		packageFileExtensions, packageURLSchemes = "fwd", "mygo-test"
+		App.mu.Lock()
+		App.ready = false
+		App.mu.Unlock()
+	})
+	defer onMain(func() {
+		packageFileExtensions, packageURLSchemes = savedExt, savedSchemes
+		App.mu.Lock()
+		App.ready = true
+		App.mu.Unlock()
+	})
+	cmd := exec.Command(os.Args[0], "-test.run=^$", "forwarded.fwd", "forwarded.NOTE", "mygo-test://queued")
+	cmd.Dir = dir
+	cmd.Env = append(cmd.Environ(), "MYGO_TEST_SECOND_INSTANCE=1")
+	out, err := cmd.Output()
+	if err != nil || strings.TrimSpace(string(out)) != "forwarded\npassed the foreground on" {
+		t.Fatalf("second instance: %s %v", out, err)
+	}
+	// Ensure accept goroutine has queued the callback before checking.
+	wait.Until(t, "whenReady queue to receive the forwarded launch", func() bool {
+		App.mu.Lock()
+		defer App.mu.Unlock()
+		return len(App.whenReady) > 0
+	})
+	select {
+	case event := <-got:
+		t.Fatalf("delivered before ready: %s", event)
+	default:
+	}
+	// Queued file arguments use the receiver's configuration when it
+	// delivers them, even if the configuration changed after forwarding.
+	App.SetOpenFileExtensions("note")
+	defer App.SetOpenFileExtensions()
+	onMain(func() {
+		App.mu.Lock()
+		App.ready = true
+		fns := App.whenReady
+		App.whenReady = nil
+		App.mu.Unlock()
+		for _, fn := range fns {
+			fn()
+		}
+	})
+	seen := map[string]bool{}
+	for range 4 {
+		seen[wait.For(t, "queued second-instance event", got)] = true
+	}
+	if !seen["activation"] || !seen[packaged] || !seen[registered] || !seen["mygo-test://queued"] {
+		t.Fatalf("queued events: %v", seen)
+	}
 }

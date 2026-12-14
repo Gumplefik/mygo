@@ -205,12 +205,23 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         w.makeKeyAndVisible()
         window = w
         Host.shared.window = w
-        let urls = options.urlContexts.map { $0.url.absoluteString } + options.userActivities.compactMap { $0.webpageURL?.absoluteString }
+        let urls = Self.openedURLs(options.urlContexts) + options.userActivities.compactMap { $0.webpageURL?.absoluteString }
         if !urls.isEmpty { Go.send(Event.openURLs(urls: urls)) }
     }
 
     func scene(_ scene: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
-        Go.send(Event.openURLs(urls: contexts.map { $0.url.absoluteString }))
+        Go.send(Event.openURLs(urls: Self.openedURLs(contexts)))
+    }
+
+    /// The URLs the app is asked to open. A document opened in place (the
+    /// app's file associations) is outside the app's sandbox: the app may
+    /// read and write it once it starts accessing it, which it keeps doing,
+    /// as for the documents of Dialog.Open.
+    static func openedURLs(_ contexts: Set<UIOpenURLContext>) -> [String] {
+        contexts.map { c in
+            if c.url.isFileURL && c.options.openInPlace { _ = c.url.startAccessingSecurityScopedResource() }
+            return c.url.absoluteString
+        }
     }
 
     func scene(_ scene: UIScene, continue activity: NSUserActivity) {

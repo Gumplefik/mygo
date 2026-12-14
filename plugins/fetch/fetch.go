@@ -39,10 +39,11 @@ type Options struct {
 	// Client makes the requests; nil means a client of
 	// netproxy.Transport(), which follows the system's proxy settings. Its
 	// CheckRedirect limits the redirects followed when the request's
-	// redirect mode is "follow".
+	// redirect mode is "follow". Redirects from https to http, and to
+	// non-http(s) URLs, are refused before and after it is asked.
 	Client *http.Client
-	// Allow, when not nil, decides whether pages may make a request; a
-	// request it refuses rejects with an error.
+	// Allow, when not nil, decides whether pages may make a request,
+	// including each redirect followed; a request it refuses rejects with an error.
 	Allow func(r *http.Request) bool
 }
 
@@ -87,18 +88,16 @@ func (s *service) Fetch(ctx context.Context, req request, parts *mygo.Channel[pa
 const chunkSize = 64 << 10
 
 func (s *service) fetch(ctx context.Context, req request, send func(part) error) error {
-	r, err := http.NewRequestWithContext(ctx, req.Method, req.URL, nil)
+	var body io.Reader
+	if req.Body != nil {
+		body = bytes.NewReader(req.Body) // sent with its length, 0 included
+	}
+	r, err := http.NewRequestWithContext(ctx, req.Method, req.URL, body)
 	if err != nil {
 		return err
 	}
 	if r.URL.Scheme != "http" && r.URL.Scheme != "https" {
 		return fmt.Errorf("unsupported URL scheme %q", r.URL.Scheme)
-	}
-	if req.Body != nil {
-		r.Body = io.NopCloser(bytes.NewReader(req.Body))
-		r.ContentLength = int64(len(req.Body))
-		body := req.Body
-		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 	}
 	for _, h := range req.Headers {
 		switch http.CanonicalHeaderKey(h[0]) {
@@ -123,12 +122,34 @@ func (s *service) fetch(ctx context.Context, req request, send func(part) error)
 		case "error":
 			return errors.New("redirected with redirect mode \"error\"")
 		}
+		// Credentials and custom headers would resend over plaintext:
+		// never downgrade, whatever the policies below say. Checked
+		// again after them: they receive the live request and could
+		// rewrite its scheme.
+		refuse := func() error {
+			switch {
+			case next.URL.Scheme != "http" && next.URL.Scheme != "https":
+				return errors.New("refused a redirect to a non-http(s) url")
+			case len(via) > 0 && via[len(via)-1].URL.Scheme == "https" && next.URL.Scheme == "http":
+				return errors.New("refused an https-to-http redirect")
+			}
+			return nil
+		}
+		if err := refuse(); err != nil {
+			return err
+		}
 		if check != nil {
 			if err := check(next, via); err != nil {
 				return err
 			}
 		} else if len(via) >= 20 { // as browsers
 			return errors.New("too many redirects")
+		}
+		if s.opts.Allow != nil && !s.opts.Allow(next) {
+			return fmt.Errorf("the app does not allow requests to %s", next.URL.Redacted())
+		}
+		if err := refuse(); err != nil {
+			return err
 		}
 		redirected = true
 		return nil

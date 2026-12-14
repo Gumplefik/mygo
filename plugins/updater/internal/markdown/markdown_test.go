@@ -2,6 +2,7 @@ package markdown
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -50,6 +51,51 @@ func TestHTML(t *testing.T) {
 		if got := HTML(Parse(tc.in)); got != tc.want {
 			t.Errorf("HTML(Parse(%q))\n got %s\nwant %s", tc.in, got, tc.want)
 		}
+	}
+}
+
+// Links nest the same way quotes do, and nested brackets rescan:
+// 5000-deep link nesting and bracket floods flatten and bail
+// instead of recursing and rescanning per level.
+func TestDeepInlineNesting(t *testing.T) {
+	nested := strings.Repeat("[", 5000) + "x" + strings.Repeat("](mailto:a)", 5000)
+	if n := strings.Count(HTML(Parse(nested)), "<a "); n > 32 {
+		t.Errorf("%d nested links kept, want at most 32", n)
+	}
+	if got := HTML(Parse(strings.Repeat("[", 5000) + "x")); !strings.Contains(got, strings.Repeat("[", 100)) {
+		t.Errorf("bracket flood lost its text: %.40q", got)
+	}
+}
+
+// Release notes come from the update feed, capped at 1 MiB: nesting
+// deeper than a changelog ever goes must flatten, not recurse until
+// the stack overflows (fatal, on the automatic check, every launch).
+func TestDeepNesting(t *testing.T) {
+	quote := HTML(Parse(strings.Repeat(">", 5000) + " x"))
+	if n := strings.Count(quote, "<blockquote>"); n > 32 {
+		t.Errorf("%d nested quotes kept, want at most 32", n)
+	}
+	var list strings.Builder
+	for i := range 200 {
+		list.WriteString(strings.Repeat("  ", i) + "- x\n")
+	}
+	if n := strings.Count(HTML(Parse(list.String())), "<ul>"); n > 32 {
+		t.Errorf("%d nested lists kept, want at most 32", n)
+	}
+}
+
+// A long paragraph collects its text in one builder, not a string grown
+// per character: that was quadratic, and a 1 MiB paragraph in the feed
+// froze the app for most of a minute.
+func TestLongParagraph(t *testing.T) {
+	src := strings.Repeat("a", 1<<16)
+	var got []Block
+	allocs := testing.AllocsPerRun(1, func() { got = Parse(src) })
+	if allocs > 100 {
+		t.Errorf("%v allocations for a paragraph of %d bytes, want at most 100", allocs, len(src))
+	}
+	if len(got) != 1 || len(got[0].Inlines) != 1 || got[0].Inlines[0].Text != src {
+		t.Errorf("Parse of a long paragraph changed its text")
 	}
 }
 

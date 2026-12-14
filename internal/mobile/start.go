@@ -20,11 +20,18 @@ func start() {
 	redirectOutput()
 	if h, ok := theHost.(interface{ callHere(msg []byte) []byte }); ok {
 		askTimeZone(h)
+		registerEarlyFonts(h)
 	}
-	go func() {
-		runtime.LockOSThread()
-		mainMain()
-	}()
+	go runMain(mainMain)
+}
+
+// runMain runs main, the app's main function, on the goroutine it is
+// called on, which it makes the main thread from the start: a goroutine
+// main starts before App.Run waits for the app, as on desktops.
+func runMain(main func()) {
+	runtime.LockOSThread()
+	mainGoroutine.Store(goroutineID())
+	main()
 }
 
 // drain runs the calls Go made of the host, on the UI thread.
@@ -37,7 +44,14 @@ func drain() {
 // redirectOutput sends what the app writes to its standard output and
 // error to the system's log, line by line, where phones show nothing of
 // them.
+//
+// The report of a panic or fatal error that ends the app would not get
+// through: the runtime writes it to the pipe and exits before the line
+// reader runs. keepCrashOutput has it written, whole, where it shows as
+// well (on iOS App.Run sends it to the crash log instead, but in
+// development).
 func redirectOutput() {
+	keepCrashOutput()
 	for _, f := range []struct {
 		file **os.File
 		err  bool

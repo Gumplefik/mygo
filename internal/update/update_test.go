@@ -1,7 +1,9 @@
 package update
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -25,6 +27,13 @@ func TestCompare(t *testing.T) {
 		{"1.0.0-beta.2", "1.0.0-beta.10", -1},
 		{"1.0.0-alpha", "1.0.0-beta", -1},
 		{"1.0.0+build.5", "1.0.0", 0},
+		{"99999999999999999999.0.0", "100000000000000000000.0.0", -1},
+		{"1.0.0-99999999999999999999", "1.0.0-100000000000000000000", -1},
+		{"1.0.0-99999999999999999999", "1.0.0--99999999999999999999", -1},
+		{"1.0.0--2", "1.0.0--3", -1}, // hyphenated identifiers are words, not negative numbers
+		{"1.01.2", "1.1.3", -1},      // fields equal as numbers leave the later ones to compare
+		{"2024.1.15", "2024.01.16", -1},
+		{"1.01.2", "1.1.2", 0},
 	} {
 		if got := Compare(c.a, c.b); got != c.want {
 			t.Errorf("Compare(%q, %q) = %d, want %d", c.a, c.b, got, c.want)
@@ -104,21 +113,111 @@ func TestArchive(t *testing.T) {
 
 func TestReleaseNotes(t *testing.T) {
 	changelog := "# Changelog\n\nIntro.\n\n## 1.2.0 - 2026-09-19\n\nFaster.\n\n### Fixed\n- Drafts\n\n## 1.1.0\n- Tray\n"
-	if got := ReleaseNotes(changelog, "1.2.0"); got != "Faster.\n\n### Fixed\n- Drafts" {
+	if got, _ := ReleaseNotes(changelog, "1.2.0"); got != "Faster.\n\n### Fixed\n- Drafts" {
 		t.Errorf("notes = %q", got)
 	}
-	if got := ReleaseNotes(changelog, "v1.1.0"); got != "- Tray" {
+	if got, _ := ReleaseNotes(changelog, "v1.1.0"); got != "- Tray" {
 		t.Errorf("notes = %q", got)
 	}
-	if got := ReleaseNotes(changelog, "1.3.0"); got != "" {
+	if got, _ := ReleaseNotes(changelog, "1.3.0"); got != "" {
 		t.Errorf("notes = %q", got)
 	}
 
 	// Keep a Changelog, with a Windows checkout's line endings.
 	keep := "# Changelog\r\n\r\n## [Unreleased]\r\n\r\n- Soon\r\n\r\n## [1.2.0] - 2026-09-19\r\n\r\n- Faster\r\n\r\n## [v1.1.0](https://example.com/compare/v1.0.0...v1.1.0)\r\n- Tray\r\n"
 	for version, want := range map[string]string{"1.2.0": "- Faster", "1.1.0": "- Tray", "Unreleased": "- Soon", "1.0.0": ""} {
-		if got := ReleaseNotes(keep, version); got != want {
+		if got, _ := ReleaseNotes(keep, version); got != want {
 			t.Errorf("notes of %s = %q, want %q", version, got, want)
 		}
+	}
+}
+
+// writeTestArchive writes an update archive of the entries given, in order:
+// a file of its body, or a link to a target.
+func writeTestArchive(t *testing.T, entries ...[3]string) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, e := range entries {
+		kind, name, s := e[0], e[1], e[2]
+		hdr := &tar.Header{Name: name, Mode: 0o644}
+		switch kind {
+		case "file":
+			hdr.Typeflag, hdr.Size = tar.TypeReg, int64(len(s))
+		case "link":
+			hdr.Typeflag, hdr.Linkname = tar.TypeSymlink, s
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if kind == "file" {
+			tw.Write([]byte(s))
+		}
+	}
+	tw.Close()
+	gz.Close()
+	return &buf
+}
+
+// A chain of links whose texts each stay inside the app can still lead out
+// of it; the archive unpacks through the app's folder as a root, so nothing
+// is written outside.
+func TestExtractArchiveLinkChain(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "app")
+	os.MkdirAll(filepath.Join(base, "x"), 0o755)
+	// "a" is the app's folder itself, so "a/l" -> "../x" is outside it
+	ar := writeTestArchive(t, [3]string{"link", "a", "."}, [3]string{"link", "a/l", "../x"}, [3]string{"file", "a/l/evil", "!"})
+	if err := ExtractArchive(ar, dir); err == nil {
+		t.Fatal("unpacked through a chain of links")
+	}
+	if _, err := os.Stat(filepath.Join(base, "x", "evil")); err == nil {
+		t.Fatal("a file was written outside the app")
+	}
+	// links that stay inside still unpack
+	ok := writeTestArchive(t, [3]string{"file", "lib/real", "data"}, [3]string{"link", "lib/alias", "real"})
+	if err := ExtractArchive(ok, t.TempDir()); err != nil {
+		t.Fatalf("links inside the app: %v", err)
+	}
+}
+
+// An archive that unpacks to more than MaxUnpackedSize is refused.
+func TestExtractArchiveLimit(t *testing.T) {
+	old := MaxUnpackedSize
+	MaxUnpackedSize = 10
+	defer func() { MaxUnpackedSize = old }()
+	if err := ExtractArchive(writeTestArchive(t, [3]string{"file", "a", "12345"}, [3]string{"file", "b", "12345"}), t.TempDir()); err != nil {
+		t.Fatalf("at the limit: %v", err)
+	}
+	if err := ExtractArchive(writeTestArchive(t, [3]string{"file", "a", "123456"}, [3]string{"file", "b", "12345"}), t.TempDir()); err == nil {
+		t.Fatal("over the limit, unpacked")
+	}
+}
+
+// A file's signature holds for what it is, and for nothing that differs
+// in a field: another app signed with the same key, another target or
+// version, or a delta from another version.
+func TestVerifyFile(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	sum := sha256.Sum256([]byte("archive"))
+	f := File{App: "com.example.app", Kind: "delta", Target: "darwin-arm64", Version: "1.1.0", From: "1.0.0"}
+	sig := SignFile(priv, f, sum[:])
+	if err := VerifyFile(pub, f, sum[:], sig); err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range []File{
+		{App: "com.example.other", Kind: f.Kind, Target: f.Target, Version: f.Version, From: f.From},
+		{App: f.App, Kind: "archive", Target: f.Target, Version: f.Version, From: f.From},
+		{App: f.App, Kind: f.Kind, Target: "darwin-amd64", Version: f.Version, From: f.From},
+		{App: f.App, Kind: f.Kind, Target: f.Target, Version: "1.2.0", From: f.From},
+		{App: f.App, Kind: f.Kind, Target: f.Target, Version: f.Version, From: "0.9.0"},
+	} {
+		if VerifyFile(pub, other, sum[:], sig) == nil {
+			t.Errorf("signed as %+v, verified as %+v", f, other)
+		}
+	}
+	if VerifyFile(pub, f, sum[:], Sign(priv, sum[:])) == nil {
+		t.Error("the bare signature of the digest verified as the file's")
 	}
 }

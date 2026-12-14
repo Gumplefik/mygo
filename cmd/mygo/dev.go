@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -43,6 +44,8 @@ Changes to the Go code, mygo.json or mygo.config.ts, the icon, the
 resources or the catalogs of messages rebuild the app, regenerate the
 TypeScript client and the accessors of the catalogs, and relaunch it. A build that fails to compile keeps the previous one running; the next
 change tries again. Frontend changes are left to the dev server. Quitting the app ends mygo dev.
+Each build's windows come back where the previous build's were, unless
+their code asks for another position or size.
 
 On a terminal, type r and Enter to rebuild and restart the app, c to clear
 the console, q to quit, h for help.
@@ -85,10 +88,15 @@ keep it: the app's own setting is left as it is.`)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	con.startBanner("dev")
 	s := &devSession{root: c.root, sign: *sign, name: devConfig(c).Name, env: []string{"MYGO_ENV=development"}}
 	switch *platform {
 	case "":
 		s.sign = devSign(c, *sign)
+		// Each build's windows come back where the last one's were
+		// (mygo's window_state_dev.go), from the session's start.
+		_ = os.Remove(s.windowsFile())
+		s.env = append(s.env, "MYGO_DEV_WINDOWS="+s.windowsFile())
 	case "ios":
 		if s.device, err = iosRunTarget(*device); err != nil {
 			return err
@@ -123,7 +131,6 @@ keep it: the app's own setting is left as it is.`)
 		os.Exit(130)
 	}()
 
-	con.startBanner("dev")
 	// The accessors of the catalogs and the TypeScript client come first:
 	// the app and the frontend import them.
 	if err := generateI18n(c); err != nil {
@@ -231,6 +238,7 @@ func devSign(c *Config, sign string) string {
 	if runtime.GOOS != "darwin" || c.MacOS.ProvisioningProfile != "" {
 		return "-"
 	}
+	t := con.start("Finding the signing identity")
 	out, _ := exec.Command("security", "find-identity", "-v", "-p", "codesigning").Output()
 	team := signingTeam(c.MacOS.SigningIdentity)
 	var teams map[string]string
@@ -240,10 +248,11 @@ func devSign(c *Config, sign string) string {
 	}
 	hash, name := developmentIdentity(string(out), teams, team)
 	if hash == "" {
+		t.stop()
 		warnf("Signing the development app ad hoc: macOS asks again for its permissions and Keychain items after each build. An Apple Development certificate keeps them; Xcode makes one for an Apple ID, free, in Settings > Accounts > Manage Certificates")
 		return "-"
 	}
-	logf("Signing the development app as %s", name)
+	t.done("Signing the development app as " + identityKind(name))
 	return hash
 }
 
@@ -259,6 +268,7 @@ type devSession struct {
 	i18nWarnings string // the warnings of the catalogs last shown
 	iconKey      string
 	icns         []byte
+	car          *assetCatalog
 	mainFor      string // the Main that mainDir is the package directory of
 	mainDir      string
 	// What the phone has installed, which a change of the Go code keeps: the
@@ -337,6 +347,12 @@ func (s *devSession) run(ctx context.Context, c *Config) error {
 		case restart:
 			running, title, verb = [32]byte{}, "Restarting ", "Restarted "
 		}
+		if !s.liveRunning() {
+			// None runs, or a build stopped it and then failed, which
+			// the loop may hear before the stopped one's exit: launch
+			// even an unchanged build.
+			running = [32]byte{}
+		}
 		// Why it builds: the step's title is plain, its line dims it.
 		why := ""
 		if len(changed) > 0 {
@@ -389,7 +405,10 @@ func (s *devSession) run(ctx context.Context, c *Config) error {
 			return nil
 		case <-exited:
 			if s.app.replaced.Load() {
-				s.setApp(nil) // stopped for the next build
+				// Stopped for the next build, which sets the fingerprint
+				// once it runs: none runs if it fails.
+				s.setApp(nil)
+				s.sum = [32]byte{}
 				continue
 			}
 			err, exe := s.app.err, s.app.exe
@@ -573,18 +592,27 @@ func devHelp() string {
 
 // devConfig configures the development app: "<Name> Dev" with the
 // identifier "<identifier>.dev", so that its data, preferences and single
-// instance lock stay apart from the production app's, and the icon's -dev
-// sibling for its icon, when there is one, to tell it from the app's.
+// instance lock stay apart from the production app's, and the icons' -dev
+// siblings, when present, to tell it from the app's, including macos.icon.
+// It carries no macOS app extensions, which the system would offer a second
+// copy of.
 func devConfig(c *Config) *Config {
 	d := *c
 	d.deps = nil // a build of its own, which lists its packages anew
 	d.Name += " Dev"
 	d.Identifier += ".dev"
+	d.MacOS.Extensions = nil
+	d.Android.dev = true
 	if d.Slug != "" {
 		d.Slug += "-dev"
 	}
 	if icon := c.devIcon(); icon != "" {
 		d.Icon = icon
+	}
+	if c.MacOS.Icon != "" {
+		if icon := devIconPath(c.MacOS.Icon); fileExists(c.path(icon)) {
+			d.MacOS.Icon = icon
+		}
 	}
 	return &d
 }
@@ -664,16 +692,21 @@ func (s *devSession) buildAndLaunch(ctx context.Context, t *task, running [32]by
 		return nil, sum, err
 	}
 	var icns []byte
+	var car *assetCatalog
 	if runtime.GOOS == "darwin" {
-		if icns, err = s.icon(dc); err != nil {
+		if icns, car, err = s.icon(dc); err != nil {
 			return nil, sum, err
 		}
-		iconFile := ""
+		iconFile, iconName := "", ""
 		if icns != nil {
 			iconFile = bundleIcon
 		}
 		h.Write(icns)
-		h.Write(infoPlist(dc, name, iconFile, ""))
+		if car != nil {
+			iconName = bundleIconName
+			h.Write(car.data)
+		}
+		h.Write(infoPlist(dc, name, iconFile, iconName))
 		if err := hashEntitlements(h, dc); err != nil {
 			return nil, sum, err
 		}
@@ -701,7 +734,7 @@ func (s *devSession) buildAndLaunch(ctx context.Context, t *task, running [32]by
 	exe := filepath.Join(dir, name)
 	if runtime.GOOS == "darwin" {
 		t.set("signing")
-		app, err := writeBundle(dc, stage, bin, icns, nil, res)
+		app, err := writeBundle(dc, stage, bin, icns, car, res)
 		if err != nil {
 			return nil, sum, err
 		}
@@ -713,7 +746,7 @@ func (s *devSession) buildAndLaunch(ctx context.Context, t *task, running [32]by
 			return nil, sum, err
 		}
 		exe = bundleExecutable(final)
-	} else if err := placeBuild(stage, dir, res); err != nil {
+	} else if err := placeDevBuild(stage, dir, res, s.stopLive); err != nil {
 		return nil, sum, err
 	}
 	s.stopLive()
@@ -791,6 +824,22 @@ func placeBuild(stage, dir string, res []resource) error {
 	return nil
 }
 
+// placeDevBuild places a development build as placeBuild does while the
+// previous one runs, and when a changed resource cannot be replaced, as
+// Windows keeps a program the app started or a file it has open, stops it
+// with stop, which returns once it and the processes it started exited,
+// and places the build again. A resource still in use then fails the
+// build, by name.
+func placeDevBuild(stage, dir string, res []resource, stop func()) error {
+	err := placeBuild(stage, dir, res)
+	var inUse *resourceInUseError
+	if !errors.As(err, &inUse) {
+		return err
+	}
+	stop()
+	return placeBuild(stage, dir, res)
+}
+
 // windowsResources puts the resources of the development app (icon,
 // manifest, version) in the main package for one build, as mygo build does:
 // its windows take the executable's icon. It returns the function that
@@ -806,24 +855,47 @@ func (s *devSession) windowsResources(c, dc *Config) (cleanup func(), err error)
 	return windowsResources(dc, s.mainDir, runtime.GOARCH)
 }
 
-// icon returns the app icon as .icns, rendering it only when it changed.
-func (s *devSession) icon(c *Config) ([]byte, error) {
-	if c.Icon == "" {
-		return nil, nil
+// icon returns the app's icon as mygo build makes it: macos.icon's asset
+// catalog, when it is an Assets.car or an Icon Composer .icon, and the
+// .icns, macos.icon's own or the icon rendered. It makes them again only
+// when one of their files changed: compiling a .icon takes actool seconds.
+func (s *devSession) icon(c *Config) ([]byte, *assetCatalog, error) {
+	if c.Icon == "" && c.MacOS.Icon == "" {
+		return nil, nil, nil
 	}
-	info, err := os.Stat(c.path(c.Icon))
-	if err != nil {
-		return nil, err
-	}
-	key := fmt.Sprint(c.path(c.Icon), info.Size(), info.ModTime().UnixNano())
-	if key != s.iconKey {
-		icns, err := appIcon(c)
-		if err != nil {
-			return nil, err
+	var key strings.Builder
+	for _, icon := range []string{c.Icon, c.MacOS.Icon} {
+		if icon == "" {
+			continue
 		}
-		s.iconKey, s.icns = key, icns
+		err := filepath.WalkDir(c.path(icon), func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(&key, path, info.Size(), info.ModTime().UnixNano())
+			return nil
+		})
+		// A missing icon is an error only where it is used, as in mygo build.
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, nil, err
+		}
 	}
-	return s.icns, nil
+	if key.String() != s.iconKey {
+		car, err := appCatalog(c)
+		if err != nil {
+			return nil, nil, err
+		}
+		icns, err := bundleICNS(c, car)
+		if err != nil {
+			return nil, nil, err
+		}
+		s.iconKey, s.icns, s.car = key.String(), icns, car
+	}
+	return s.icns, s.car, nil
 }
 
 // installDesktopEntry gives the dev build on Linux a desktop entry in the
@@ -949,6 +1021,12 @@ func (s *devSession) launch(exe string, args ...string) (*devProcess, error) {
 // again writes the arguments it passes.
 func (s *devSession) relaunchFile() string {
 	return filepath.Join(s.root, ".mygo", "dev", "relaunch-args")
+}
+
+// windowsFile is where a build keeps the frames of its windows, for the
+// next build to show its windows there.
+func (s *devSession) windowsFile() string {
+	return filepath.Join(s.root, ".mygo", "dev", "windows.json")
 }
 
 // takeRelaunchArgs returns the arguments that the build that exited with

@@ -24,16 +24,21 @@ type decoder struct {
 	last int64
 	// more finds the next fragment's packets, and says if there were
 	// any. Nil once all are found.
-	more   func() bool
-	prime  int64 // the encoder's priming, in frames, to drop
-	frames int64 // the length, or -1 if unknown
-	exact  bool  // whether it is: then what's past it is padding, dropped
-	next   int   // the packet decoded next
-	pos    int64 // the frame Read returns next
-	skip   int64 // frames to drop before it
-	packet []byte
-	out    []float32
-	pend   []float32
+	more    func() (bool, error)
+	prime   int64 // the encoder's priming, in frames, to drop
+	frames  int64 // the length, or -1 if unknown
+	exact   bool  // whether it is: then what's past it is padding, dropped
+	next    int   // the packet decoded next
+	pos     int64 // the frame Read returns next
+	skip    int64 // frames to drop before it
+	packet  []byte
+	out     []float32
+	pend    []float32
+	drained bool
+}
+
+type drainer interface {
+	Drain(dst []float32) ([]float32, error)
 }
 
 func newDecoder(r io.ReaderAt, size int64) (*decoder, error) {
@@ -68,10 +73,21 @@ func newDecoder(r io.ReaderAt, size int64) (*decoder, error) {
 		// From the segment index: the fragments are found as they play.
 		d.frames = frames(t.Duration) - d.prime
 	} else {
-		for d.findMore() {
+		for {
+			found, err := d.findMore()
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				break
+			}
 		}
 	}
-	if !d.have(0) {
+	var errHave error
+	if !d.have(0, &errHave) {
+		if errHave != nil {
+			return nil, errHave
+		}
 		return nil, errors.New("mp4: no fragments")
 	}
 	return d, nil
@@ -109,10 +125,16 @@ func (d *decoder) packetStart(i int) int64 {
 	return d.ends[i-1]
 }
 
-// have says whether packet i is known, finding more if need be.
-func (d *decoder) have(i int) bool {
+// have says whether packet i is known, finding more if need be. A read
+// that fails finding them is err's.
+func (d *decoder) have(i int, err *error) bool {
 	for i >= len(d.offs) {
-		if !d.findMore() {
+		found, e := d.findMore()
+		if e != nil {
+			*err = e
+			return false
+		}
+		if !found {
 			return false
 		}
 	}
@@ -121,29 +143,55 @@ func (d *decoder) have(i int) bool {
 
 // findMore finds the next fragment's packets, if there are any left to
 // find. Once all are found, the length is known.
-func (d *decoder) findMore() bool {
+func (d *decoder) findMore() (bool, error) {
 	if d.more == nil {
-		return false
+		return false, nil
 	}
-	if d.more() {
-		return true
+	found, err := d.more()
+	if err != nil {
+		return false, err
+	}
+	if found {
+		return true, nil
 	}
 	d.more = nil
 	if len(d.ends) > 0 {
 		d.frames, d.exact = d.length()-d.prime, true
 	}
-	return false
+	return false, nil
 }
 
 func (d *decoder) Read(dst []float32) (int, error) {
 	for len(d.pend) == 0 {
-		if !d.have(d.next) {
+		var err error
+		if !d.have(d.next, &err) {
+			if err != nil {
+				return 0, err
+			}
+			if !d.drained {
+				d.drained = true
+				if dr, ok := d.codec.(drainer); ok {
+					out, derr := dr.Drain(d.out[:0])
+					d.out = out
+					if derr != nil {
+						return 0, derr
+					}
+					drop := min(d.skip, int64(len(out)/2))
+					d.skip -= drop
+					d.pend = out[drop*2:]
+					if len(d.pend) > 0 {
+						continue
+					}
+				}
+			}
 			return 0, io.EOF
 		}
 		if !d.exact {
 			// Whether this is the last packet, whose padding is dropped:
 			// the next fragment's are found, if any.
-			d.have(d.next + 1)
+			if !d.have(d.next+1, &err) && err != nil {
+				return 0, err
+			}
 		}
 		size := d.sizes[d.next]
 		if cap(d.packet) < size {
@@ -188,7 +236,14 @@ func (d *decoder) SetPosition(frame int64) error {
 		frame = min(frame, d.frames)
 	}
 	at := frame + d.prime
-	for (len(d.ends) == 0 || d.ends[len(d.ends)-1] <= at) && d.findMore() {
+	for len(d.ends) == 0 || d.ends[len(d.ends)-1] <= at {
+		found, err := d.findMore()
+		if err != nil {
+			return err
+		}
+		if !found {
+			break
+		}
 	}
 	i := sort.Search(len(d.ends), func(i int) bool { return d.ends[i] > at })
 	start := max(0, i-d.codec.Preroll())
@@ -196,28 +251,37 @@ func (d *decoder) SetPosition(frame int64) error {
 	d.next, d.pos = start, frame
 	d.skip = at - d.packetStart(start)
 	d.pend = nil
+	d.drained = false
 	return nil
 }
 
 // fragments has the decoder find a fragmented file's packets as it needs
-// them, a fragment at a time, walking the boxes after the movie header.
+// them, a fragment at a time, walking the boxes after the movie header. A
+// read that fails is the error of more's caller, not the end of the file,
+// unless the file ends there: one cut short plays what it has.
 func (d *decoder) fragments(t *track, size int64, frames func(int64) int64) {
 	off := t.Next
 	var h [16]byte
-	d.more = func() bool {
+	failed := func(err error) (bool, error) {
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return false, nil
+		}
+		return false, err
+	}
+	d.more = func() (bool, error) {
 		for off+8 <= size {
 			if _, err := d.r.ReadAt(h[:8], off); err != nil {
-				return false
+				return failed(err)
 			}
 			n, head := int64(binary.BigEndian.Uint32(h[:])), int64(8)
 			if n == 1 {
 				if _, err := d.r.ReadAt(h[8:], off+8); err != nil {
-					return false
+					return failed(err)
 				}
 				n, head = int64(binary.BigEndian.Uint64(h[8:])), 16
 			}
 			if n < head {
-				return false // to the end, or broken: no more fragments
+				return false, nil // to the end, or broken: no more fragments
 			}
 			at := off
 			off += n
@@ -225,23 +289,24 @@ func (d *decoder) fragments(t *track, size int64, frames func(int64) int64) {
 				continue
 			}
 			if n > 16<<20 {
-				return false
+				return false, nil
 			}
 			moof := make([]byte, n-head)
 			if _, err := d.r.ReadAt(moof, at+head); err != nil {
-				return false
+				off = at // read it again if asked again
+				return failed(err)
 			}
 			found := len(t.Sizes)
 			if err := t.fragment(moof, at); err != nil {
-				return false
+				return false, nil
 			}
 			for i := found; i < len(t.Sizes); i++ {
 				d.add(t.Offsets[i], int(t.Sizes[i]), frames(t.Ends[i]))
 			}
 			if len(t.Sizes) > found {
-				return true
+				return true, nil
 			}
 		}
-		return false
+		return false, nil
 	}
 }
