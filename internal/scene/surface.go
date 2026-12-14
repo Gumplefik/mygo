@@ -36,6 +36,11 @@ type Surface struct {
 	// a mismatch, or an error for a failed import. It must not block.
 	AdapterLUID   uint64
 	OnSharedError func(uint64, error)
+	// NativeRetired closes when the producer discards this texture pool.
+	// OnSharedBusy requests another draw after a transient keyed mutex timeout.
+	// It returns false when the producer has exhausted its retries.
+	NativeRetired <-chan struct{}
+	OnSharedBusy  func() bool
 }
 
 // SurfaceFormat is the pixel format of a Surface.

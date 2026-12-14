@@ -35,6 +35,8 @@ var (
 // sharedTexture is a texture a decoder shares, opened on the renderer's
 // device.
 type sharedTexture struct {
+	retired <-chan struct{}
+	onError func(uint64, error) // held only between AcquireSync and ReleaseSync
 	texture
 	mutex uintptr // IDXGIKeyedMutex
 }
@@ -46,7 +48,7 @@ type videoState struct {
 	shared  map[uint64]*sharedTexture
 	// acquired are the keyed mutexes the frame being drawn holds, released
 	// once its draws are issued (releaseShared).
-	acquired []uintptr
+	acquired []*sharedTexture
 }
 
 // surfaceView returns the view of the texture of a frame of video: its
@@ -125,7 +127,7 @@ func (r *Renderer) sharedView(s *scene.Surface) uintptr {
 			v.device1 = 0
 			return report("d3d11: ID3D11Device1 unavailable")
 		}
-		t = &sharedTexture{}
+		t = &sharedTexture{retired: s.NativeRetired}
 		if failed(call(v.device1, devOpenSharedResource1, s.Native, uintptr(unsafe.Pointer(&iidID3D11Texture2D)), uintptr(unsafe.Pointer(&t.tex)))) {
 			return report("d3d11: OpenSharedResource1 failed")
 		}
@@ -142,14 +144,22 @@ func (r *Renderer) sharedView(s *scene.Surface) uintptr {
 		v.shared[s.NativeID] = t
 	}
 	if t.lastFrame != r.frame || !v.holds(t.mutex) {
-		hr := call(t.mutex, keyedAcquireSync, 0, acquireTimeout)
+		timeout := uintptr(acquireTimeout)
+		if s.OnSharedBusy != nil {
+			timeout = 5
+		}
+		hr := call(t.mutex, keyedAcquireSync, 0, timeout)
 		if hr != 0 && hr != waitTimeout {
 			return report("d3d11: AcquireSync failed")
 		}
 		if hr == waitTimeout {
+			if s.OnSharedBusy != nil && !s.OnSharedBusy() {
+				return report("d3d11: repeated AcquireSync timeout")
+			}
 			return 0
 		}
-		v.acquired = append(v.acquired, t.mutex)
+		t.onError = s.OnSharedError
+		v.acquired = append(v.acquired, t)
 	}
 	t.lastFrame = r.frame
 	return t.srv
@@ -157,7 +167,7 @@ func (r *Renderer) sharedView(s *scene.Surface) uintptr {
 
 func (v *videoState) holds(mutex uintptr) bool {
 	for _, m := range v.acquired {
-		if m == mutex {
+		if m.mutex == mutex {
 			return true
 		}
 	}
@@ -167,20 +177,37 @@ func (v *videoState) holds(mutex uintptr) bool {
 // releaseShared releases the keyed mutexes of the shared textures the
 // frame read, its draws issued.
 func (r *Renderer) releaseShared() {
-	for _, m := range r.video.acquired {
-		call(m, keyedReleaseSync, 0)
+	for _, t := range r.video.acquired {
+		if hr := call(t.mutex, keyedReleaseSync, 0); hr != 0 && t.onError != nil {
+			t.onError(r.video.luid, errors.New("d3d11: ReleaseSync failed"))
+		}
+		t.onError = nil
 	}
+	clear(r.video.acquired)
 	r.video.acquired = r.video.acquired[:0]
+	// A paused player might not produce another 240 draws. Evict only
+	// retired imports, after this frame has released every keyed mutex.
+	for id, t := range r.video.shared {
+		select {
+		case <-t.retired:
+			r.freeShared(id, t)
+		default:
+		}
+	}
+}
+
+func (r *Renderer) freeShared(id uint64, t *sharedTexture) {
+	free(&t.mutex)
+	free(&t.srv)
+	free(&t.tex)
+	delete(r.video.shared, id)
 }
 
 // sweepShared closes the shared textures no frame read for a while.
 func (r *Renderer) sweepShared(all bool) {
 	for key, t := range r.video.shared {
 		if all || r.frame-t.lastFrame > 240 {
-			free(&t.mutex)
-			free(&t.srv)
-			free(&t.tex)
-			delete(r.video.shared, key)
+			r.freeShared(key, t)
 		}
 	}
 	if all {

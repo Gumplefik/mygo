@@ -150,3 +150,15 @@ func TestSharedTextureFeedback(t *testing.T) {
 		t.Fatal("invalid texture did not report an import error")
 	}
 }
+
+func TestRetireOnlyDiscardedVideoTextures(t *testing.T) {
+	var r Renderer
+	done := make(chan struct{})
+	live := make(chan struct{})
+	r.video.shared = map[uint64]*sharedTexture{1: {retired: done}, 2: {retired: live}, 3: {}}
+	close(done)
+	r.releaseShared()
+	if r.video.shared[1] != nil || len(r.video.shared) != 2 {
+		t.Fatal("retired pool retained or unrelated texture evicted")
+	}
+}
