@@ -279,3 +279,15 @@ func (r *Renderer) dropDevice() {
 	r.dev, r.classes = nil, nil
 	releaseDevice(d)
 }
+
+// CurrentAdapterLUID returns the hardware device shared by existing
+// renderers without allocating a device for an unopened window.
+func CurrentAdapterLUID() uint64 {
+	devices.Lock()
+	defer devices.Unlock()
+	d := devices.current
+	if d == nil || d.warp || deviceRemoved(d) {
+		return 0
+	}
+	return adapterInfo(d.device).luid
+}

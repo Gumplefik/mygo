@@ -135,6 +135,9 @@ func TestSharedTextureFeedback(t *testing.T) {
 	}
 	defer r.Release()
 	id := adapterInfo(r.device).luid
+	if !r.warp && CurrentAdapterLUID() != id {
+		t.Fatal("wrong initial video device")
+	}
 	if id == 0 {
 		t.Fatal("missing DXGI adapter LUID")
 	}
