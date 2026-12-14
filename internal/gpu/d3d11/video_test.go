@@ -203,3 +203,117 @@ func TestDirectBGRA(t *testing.T) {
 		t.Fatal("stale BGRA texture")
 	}
 }
+
+func TestHoldDuringVideoSwitch(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	r, err := New(hiddenWindow(t, 64, 48))
+	if err != nil {
+		t.Skip(err)
+	}
+	defer r.Release()
+	dev, ctx, _, err := device.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer free(&dev)
+	defer free(&ctx)
+	bgra := make([]byte, 64*48*4)
+	for i := 0; i < len(bgra); i += 4 {
+		bgra[i+2], bgra[i+3] = 242, 255
+	}
+	h := newSharedTexture(t, dev, ctx, 64, 48, bgra)
+	defer syscall.CloseHandle(syscall.Handle(h))
+	done := make(chan struct{})
+	img := scene.NewImageRGBA(64, 48, nil)
+	reported := false
+	img.Surface = &scene.Surface{Format: scene.SurfaceBGRA, Native: h, NativeID: 1, NativeRetired: done, OnSharedError: func(uint64, error) { reported = true }}
+	rect := scene.Rect{W: 64, H: 48}
+	s := &scene.Scene{Width: 64, Height: 48, Ops: []scene.Op{{Kind: scene.OpImage, Image: img, Rect: rect, Src: rect}}}
+	for i := 0; i < 3; i++ {
+		if i == 1 {
+			close(done)
+			img.Surface.NativeID = 2
+			img.Surface.Native = ^uintptr(0)
+		}
+		img.Changed()
+		if err := r.draw(s); err != nil {
+			t.Fatal(err)
+		}
+		pix, pitch := r.readBack(t)
+		if pix[24*pitch+32*4+2] != 242 {
+			t.Fatalf("lost picture at draw %d", i)
+		}
+	}
+	if !reported {
+		t.Fatal("missing import failure")
+	}
+	if r.previousView(img.ID()+1, 2) != 0 {
+		t.Fatal("unrelated image reused video frame")
+	}
+	img.Surface = &scene.Surface{Format: scene.SurfaceBGRA}
+	img.Surface.Planes[0] = scene.Plane{Pix: bgra, Stride: 256}
+	img.Changed()
+	if err := r.draw(s); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.video.shared) != 0 {
+		t.Fatal("held import retained after software draw")
+	}
+}
+
+func TestVideoMutexTimeout(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	r, err := New(hiddenWindow(t, 64, 48))
+	if err != nil {
+		t.Skip(err)
+	}
+	defer r.Release()
+	dev, ctx, _, err := device.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer free(&dev)
+	defer free(&ctx)
+	h := newSharedTexture(t, dev, ctx, 64, 48, make([]byte, 64*48*4))
+	defer syscall.CloseHandle(syscall.Handle(h))
+	var busy, failures int
+	s := &scene.Surface{Format: scene.SurfaceBGRA, Native: h, NativeID: 1,
+		OnSharedBusy: func() bool { busy++; return true },
+		OnSharedError: func(_ uint64, err error) {
+			if err != nil {
+				failures++
+			}
+		}}
+	if r.sharedView(s) == 0 {
+		t.Fatal("initial import")
+	}
+	r.releaseShared()
+	mutex := r.video.shared[1].mutex
+	changeKey := func(from, to uintptr) {
+		t.Helper()
+		if call(mutex, keyedAcquireSync, from, 200) != 0 || call(mutex, keyedReleaseSync, to) != 0 {
+			t.Fatal("key change failed")
+		}
+	}
+	changeKey(0, 1)
+	if r.sharedView(s) != 0 || busy != 1 || failures != 0 {
+		t.Fatal("first timeout should request a redraw")
+	}
+	changeKey(1, 0)
+	if r.sharedView(s) == 0 {
+		t.Fatal("failed to recover")
+	}
+	r.releaseShared()
+	changeKey(0, 1)
+	for range 3 {
+		if r.sharedView(s) != 0 {
+			t.Fatal("wrong key acquired")
+		}
+	}
+	if busy != 3 || failures != 1 {
+		t.Fatalf("retries %d, failures %d", busy, failures)
+	}
+	changeKey(1, 0)
+}

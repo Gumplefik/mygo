@@ -35,8 +35,11 @@ var (
 // sharedTexture is a texture a decoder shares, opened on the renderer's
 // device.
 type sharedTexture struct {
-	retired <-chan struct{}
-	onError func(uint64, error) // held only between AcquireSync and ReleaseSync
+	retired  <-chan struct{}
+	imageID  uint64 // last image to successfully sample this import
+	heldOver bool
+	timeouts int
+	onError  func(uint64, error) // held only between AcquireSync and ReleaseSync
 	texture
 	mutex uintptr // IDXGIKeyedMutex
 }
@@ -55,7 +58,17 @@ type videoState struct {
 // luma, for NV12 in memory, whose chroma chromaView returns.
 func (r *Renderer) surfaceView(img *scene.Image, s *scene.Surface) uintptr {
 	if s.Native != 0 {
-		return r.sharedView(s)
+		view := r.sharedView(s)
+		if s.OnSharedError == nil {
+			return view
+		}
+		if view != 0 {
+			t := r.video.shared[s.NativeID]
+			t.imageID = img.ID()
+			t.heldOver = false
+			return view
+		}
+		return r.previousView(img.ID(), s.NativeID)
 	}
 	t := r.images[img.ID()]
 	cw, ch := (img.W+1)/2, (img.H+1)/2
@@ -153,16 +166,42 @@ func (r *Renderer) sharedView(s *scene.Surface) uintptr {
 			return report("d3d11: AcquireSync failed")
 		}
 		if hr == waitTimeout {
-			if s.OnSharedBusy != nil && !s.OnSharedBusy() {
+			t.timeouts++
+			if s.OnSharedBusy != nil && (t.timeouts >= 3 || !s.OnSharedBusy()) {
 				return report("d3d11: repeated AcquireSync timeout")
 			}
 			return 0
 		}
+		t.timeouts = 0
 		t.onError = s.OnSharedError
 		v.acquired = append(v.acquired, t)
 	}
 	t.lastFrame = r.frame
 	return t.srv
+}
+
+// previousView keeps a picture on screen while its replacement is
+// unavailable. Reuse only a view already opened on this renderer, for
+// this image, and only if its keyed mutex can be acquired immediately.
+func (r *Renderer) previousView(imageID, exclude uint64) uintptr {
+	var best *sharedTexture
+	for id, t := range r.video.shared {
+		if id != exclude && t.imageID == imageID && imageID != 0 && (best == nil || t.lastFrame > best.lastFrame) {
+			best = t
+		}
+	}
+	if best == nil {
+		return 0
+	}
+	if !r.video.holds(best.mutex) {
+		if call(best.mutex, keyedAcquireSync, 0, 0) != 0 {
+			return 0
+		}
+		r.video.acquired = append(r.video.acquired, best)
+	}
+	best.lastFrame = r.frame
+	best.heldOver = true
+	return best.srv
 }
 
 func (v *videoState) holds(mutex uintptr) bool {
@@ -190,7 +229,9 @@ func (r *Renderer) releaseShared() {
 	for id, t := range r.video.shared {
 		select {
 		case <-t.retired:
-			r.freeShared(id, t)
+			if !t.heldOver || t.lastFrame != r.frame {
+				r.freeShared(id, t)
+			}
 		default:
 		}
 	}
