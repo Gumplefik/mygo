@@ -25,6 +25,7 @@ func TestDirectBGRA(t *testing.T) {
 	data := make([]byte, pitch*48)
 	img.Surface = &scene.Surface{Format: scene.SurfaceBGRA}
 	img.Surface.Planes[0] = scene.Plane{Pix: data, Stride: pitch}
+	var cached *texture
 	for _, red := range []byte{250, 70} {
 		for y := range 48 {
 			for x := range 64 {
@@ -36,6 +37,12 @@ func TestDirectBGRA(t *testing.T) {
 		if err := r.draw(s); err != nil {
 			t.Fatal(err)
 		}
+		r.sweep()
+		current := r.images[img.ID()]
+		if current == nil || !current.bgra || (cached != nil && current != cached) {
+			t.Fatal("BGRA texture was discarded or replaced between frames")
+		}
+		cached = current
 		pixels, stride := r.readBack(t)
 		i := stride*24 + 32*4
 		if pixels[i] != 10 || pixels[i+2] != red || pixels[i+3] != 255 {
@@ -47,5 +54,32 @@ func TestDirectBGRA(t *testing.T) {
 	img.Changed()
 	if r.imageView(img) == 0 || r.images[img.ID()].bgra {
 		t.Fatal("stale BGRA texture")
+	}
+}
+
+func TestBGRATextureLimit(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	r, err := New(hiddenWindow(t, 64, 48))
+	if err != nil {
+		t.Skip(err)
+	}
+	defer r.Release()
+	// Exercise both axes without allocating a device-sized image.
+	r.maxTexture = 32
+	for _, size := range [][2]int{{64, 24}, {24, 64}, {32, 32}} {
+		w, h := size[0], size[1]
+		img := scene.NewImageRGBA(w, h, nil)
+		s := &scene.Surface{Format: scene.SurfaceBGRA}
+		s.Planes[0] = scene.Plane{Pix: make([]byte, 4*w*h), Stride: 4 * w}
+		img.Surface = s
+		img.Restore = func() []byte { return s.RGBA(nil, w, h) }
+		if r.imageView(img) == 0 {
+			t.Fatalf("no view for %dx%d", w, h)
+		}
+		got := r.images[img.ID()]
+		if got.w != w*32/max(w, h) || got.h != h*32/max(w, h) || got.bgra != (max(w, h) == 32) {
+			t.Fatalf("%dx%d: got %dx%d, direct BGRA %v", w, h, got.w, got.h, got.bgra)
+		}
 	}
 }

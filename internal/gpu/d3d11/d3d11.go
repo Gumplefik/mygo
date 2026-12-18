@@ -985,7 +985,8 @@ func (r *Renderer) imageView(img *scene.Image) uintptr {
 		}
 		return 0
 	}
-	if s := img.Surface; s != nil && s.Native == 0 && s.Format == scene.SurfaceBGRA && s.Planes[0].Pix != nil {
+	if s := img.Surface; s != nil && s.Native == 0 && s.Format == scene.SurfaceBGRA && s.Planes[0].Pix != nil &&
+		img.W <= r.maxTexture && img.H <= r.maxTexture {
 		return r.bgraView(img, s.Planes[0])
 	}
 	if s := img.Surface; s != nil && (s.Native != 0 || s.Format == scene.SurfaceNV12 && s.Planes[1].Pix != nil) {
@@ -2198,7 +2199,7 @@ func freeTarget(t *texture) {
 // since, which no frame can draw again. Frames of video in planes have no
 // source.
 func (t *texture) collected() bool {
-	return t.chroma == nil && t.source.Value() == nil
+	return !t.bgra && t.chroma == nil && t.source.Value() == nil
 }
 
 // sweep frees the textures of images no frame drew for a while or
