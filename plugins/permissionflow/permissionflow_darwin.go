@@ -56,21 +56,20 @@ var (
 	coreOnce sync.Once
 	coreErr  error
 
-	axIsProcessTrusted             func() bool
 	axIsProcessTrustedWithOptions  func(options objc.ID) bool
 	cgPreflightScreenCaptureAccess func() bool
 	cgRequestScreenCaptureAccess   func() bool
 	cgPreflightListenEventAccess   func() bool
 	cgRequestListenEventAccess     func() bool
 	cgWindowListCopyWindowInfo     func(option, relativeTo uint32) objc.ID
-	cgEventSourceButtonState       func(state int32, button uint32) bool
 	cfRelease                      func(obj objc.ID)
 
 	// Messages of the types that Guide sends 30 times a second, which
 	// objc.Send would register anew each time.
-	sendUint  func(obj objc.ID, s objc.SEL) uint
-	sendInt   func(obj objc.ID, s objc.SEL) int
-	sendFloat func(obj objc.ID, s objc.SEL) float64
+	sendUint   func(obj objc.ID, s objc.SEL) uint
+	sendInt    func(obj objc.ID, s objc.SEL) int
+	sendFloat  func(obj objc.ID, s objc.SEL) float64
+	sendString func(obj objc.ID, s objc.SEL) string
 
 	poolPush, poolPop uintptr
 	avMediaTypeAudio  objc.ID
@@ -78,7 +77,8 @@ var (
 
 	frameworks sync.Map // path → error of loading it
 
-	macMajor int // macOS's major version
+	macMajor, macMinor            int
+	axPrompt, axTarget, axAllApps objc.ID
 )
 
 func sel(name string) objc.SEL { return objc.RegisterName(name) }
@@ -100,14 +100,12 @@ func loadCore() error {
 			fn        any
 			lib, name string
 		}{
-			{&axIsProcessTrusted, applicationServicesPath, "AXIsProcessTrusted"},
 			{&axIsProcessTrustedWithOptions, applicationServicesPath, "AXIsProcessTrustedWithOptions"},
 			{&cgPreflightScreenCaptureAccess, coreGraphicsPath, "CGPreflightScreenCaptureAccess"},
 			{&cgRequestScreenCaptureAccess, coreGraphicsPath, "CGRequestScreenCaptureAccess"},
 			{&cgPreflightListenEventAccess, coreGraphicsPath, "CGPreflightListenEventAccess"},
 			{&cgRequestListenEventAccess, coreGraphicsPath, "CGRequestListenEventAccess"},
 			{&cgWindowListCopyWindowInfo, coreGraphicsPath, "CGWindowListCopyWindowInfo"},
-			{&cgEventSourceButtonState, coreGraphicsPath, "CGEventSourceButtonState"},
 			{&cfRelease, coreFoundationPath, "CFRelease"},
 		} {
 			p, err := purego.Dlsym(libs[f.lib], f.name)
@@ -125,13 +123,27 @@ func loadCore() error {
 		purego.RegisterFunc(&sendUint, msgSend)
 		purego.RegisterFunc(&sendInt, msgSend)
 		purego.RegisterFunc(&sendFloat, msgSend)
+		purego.RegisterFunc(&sendString, msgSend)
 		poolPush, _ = purego.Dlsym(libs[libObjCPath], "objc_autoreleasePoolPush")
 		poolPop, _ = purego.Dlsym(libs[libObjCPath], "objc_autoreleasePoolPop")
 		withPool(func() {
 			type osVersion struct{ Major, Minor, Patch int }
 			info := class("NSProcessInfo").Send(sel("processInfo"))
-			macMajor = objc.Send[osVersion](info, sel("operatingSystemVersion")).Major
+			v := objc.Send[osVersion](info, sel("operatingSystemVersion"))
+			macMajor, macMinor = v.Major, v.Minor
 		})
+		constant := func(name string) objc.ID {
+			p, err := purego.Dlsym(libs[applicationServicesPath], name)
+			if err != nil || p == 0 {
+				return 0
+			}
+			return **(**objc.ID)(unsafe.Pointer(&p))
+		}
+		axPrompt = constant("kAXTrustedCheckOptionPrompt")
+		if macOS273OrLater(macMajor, macMinor) {
+			axTarget = constant("kAXTrustedCheckOptionTargetBundleIdentifier")
+			axAllApps = constant("kAXTrustedCheckTargetAllApplications")
+		}
 	})
 	return coreErr
 }
@@ -193,22 +205,16 @@ func goString(s objc.ID) string {
 	if s == 0 {
 		return ""
 	}
-	p := objc.Send[unsafe.Pointer](s, sel("UTF8String"))
-	if p == nil {
-		return ""
-	}
-	n := 0
-	for *(*byte)(unsafe.Add(p, n)) != 0 {
-		n++
-	}
-	return string(unsafe.Slice((*byte)(p), n))
+	return sendString(s, sel("UTF8String"))
 }
 
 const ungated = true
 
 func title(p Permission, t string) string {
-	// macOS 27 renamed Accessibility; its anchor stays.
 	if p == Accessibility && loadCore() == nil && macMajor >= 27 {
+		if macOS273OrLater(macMajor, macMinor) {
+			return guideMessages().Format(i18n.Locale(), "protection", nil)
+		}
 		return l10n.In(i18n.Locale()).PermissionDeviceControlAndDataAccess()
 	}
 	return t
@@ -235,13 +241,38 @@ func granted(ok bool) Status {
 	return Denied
 }
 
+// Since macOS 27.3 a check without a target can succeed for access to a
+// single app. Accessibility means control of the Mac, as on older systems.
+// Asking also puts the caller in the + menu's Recently Requested section.
+func accessibility(prompt bool) (Status, error) {
+	all := macOS273OrLater(macMajor, macMinor)
+	if all && (axTarget == 0 || axAllApps == 0) || prompt && axPrompt == 0 {
+		return Unknown, errors.New("permissionflow: missing accessibility check options")
+	}
+	if !all && !prompt {
+		return granted(axIsProcessTrustedWithOptions(0)), nil
+	}
+	var st Status
+	withPool(func() {
+		opts := class("NSMutableDictionary").Send(sel("dictionary"))
+		if all {
+			opts.Send(sel("setObject:forKey:"), axAllApps, axTarget)
+		}
+		if prompt {
+			opts.Send(sel("setObject:forKey:"), class("NSNumber").Send(sel("numberWithBool:"), true), axPrompt)
+		}
+		st = granted(axIsProcessTrustedWithOptions(opts))
+	})
+	return st, nil
+}
+
 func check(p Permission) (st Status, err error) {
 	if err := loadCore(); err != nil {
 		return Unknown, err
 	}
 	switch p {
 	case Accessibility:
-		return granted(axIsProcessTrusted()), nil
+		return accessibility(false)
 	case ScreenRecording:
 		return granted(cgPreflightScreenCaptureAccess()), nil
 	case InputMonitoring:
@@ -376,12 +407,7 @@ func request(ctx context.Context, p Permission) (Status, error) {
 		if st == Granted {
 			return st, nil
 		}
-		withPool(func() {
-			opts := class("NSDictionary").Send(sel("dictionaryWithObject:forKey:"),
-				class("NSNumber").Send(sel("numberWithBool:"), true), nsString("AXTrustedCheckOptionPrompt"))
-			st = granted(axIsProcessTrustedWithOptions(opts))
-		})
-		return st, nil
+		return accessibility(true)
 	case ScreenRecording:
 		if st == Granted {
 			return st, nil
@@ -521,16 +547,17 @@ func openSettings(p Permission) error {
 	if err := loadCore(); err != nil {
 		return err
 	}
+	return openMacSettings(p, macMajor, macMinor, openSettingsURL)
+}
+
+func openSettingsURL(url string) bool {
 	ok := false
 	mygo.RunOnMain(func() {
 		withPool(func() {
-			u := class("NSURL").Send(sel("URLWithString:"), nsString(macSettingsURL(p)))
+			u := class("NSURL").Send(sel("URLWithString:"), nsString(url))
 			ws := class("NSWorkspace").Send(sel("sharedWorkspace"))
 			ok = objc.Send[bool](ws, sel("openURL:"), u)
 		})
 	})
-	if !ok {
-		return fmt.Errorf("permissionflow: System Settings didn't open %s", macSettingsURL(p))
-	}
-	return nil
+	return ok
 }

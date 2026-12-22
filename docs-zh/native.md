@@ -618,3 +618,22 @@ func TestArchive(t *testing.T) {
 - **其余部分。** `Badge` 是 `App.SetBadgeCount` 和 `App.Dock.SetBadge` 显示在图标上的文本，`OpenedURLs` 是 `Shell.OpenExternal` 打开的 URL，`Trashed` 是 `Shell.TrashItem` 的路径（文件留在原处），`Windows` 是应用创建过的窗口，包括已关闭的。
 
 测试共用同一个应用，就像它们共用同一个进程：`Reset` 会忘掉对话框、剩下的回答、URL、启动请求、请求定位或移到废纸篓的路径和窗口，让每个测试只读到自己的部分。应用的状态保持不变：它的窗口、通知和角标。最后一个窗口关闭时应用会继续运行，如同注册了 `App.OnWindowAllClosed` 监听器的应用；退出应用的测试会让之后的测试无应用可用。原生 UI 的视图用 [`Tester`](ui/testing.md) 测试。
+
+如果需要在没有显示服务器的环境中无头运行构建好的应用——例如在 CI 中通过 [`plugins/automation`](plugins/automation.md) 驱动真实可执行文件做端到端测试——在 `App.Run` 之前调用 `apptest.Install`，并用构建标签将其排除在发布版本之外：
+
+```go
+//go:build e2e
+
+package main
+
+import (
+	"github.com/egoist/mygo/apptest"
+	_ "github.com/egoist/mygo/plugins/automation"
+)
+
+func init() {
+	apptest.Install()
+}
+```
+
+`Install` 会用假桌面替换平台后端，使 `App.Run` 持续泵送事件、按 60 Hz 绘制请求的帧（界面稳定时保持空闲），并在应用退出时正常返回（`App.Quit`、`SIGINT`/`SIGTERM` 或关闭最后一个窗口）。与 `Run` 不同，它不会改动应用自身的关闭窗口与退出行为。

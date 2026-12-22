@@ -1088,3 +1088,28 @@ notifications and badge. It keeps running when its last window
 closes, as one with an `App.OnWindowAllClosed` listener does; a test that
 quits it ends it for the tests after it. Views of native UI are tested
 with a [`Tester`](ui/testing.md).
+
+To run a built binary headlessly without a display server — for example,
+end-to-end tests driving the real executable over
+[`plugins/automation`](plugins/automation.md) in CI — call `apptest.Install`
+before `App.Run`, kept out of release builds with a build tag:
+
+```go
+//go:build e2e
+
+package main
+
+import (
+	"github.com/egoist/mygo/apptest"
+	_ "github.com/egoist/mygo/plugins/automation"
+)
+
+func init() {
+	apptest.Install()
+}
+```
+
+`Install` puts the fake desktop in place of the platform's so `App.Run` pumps
+events, draws requested frames at 60 Hz (idling when settled), and returns once
+the app quits (`App.Quit`, `SIGINT`/`SIGTERM`, or closing the last window).
+Unlike `Run`, it leaves the app's own window-close and quit behavior untouched.

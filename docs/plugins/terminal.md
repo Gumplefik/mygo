@@ -392,6 +392,11 @@ term, err := terminal.New(terminal.Options{
   Calls can nest or overlap. Read `ProgramStatuses()` for the current
   records. Without the callback the terminal keeps no records and leaves
   queries unanswered.
+- `DisableLinkClick` turns off Command+click (Control+click elsewhere)
+  for hyperlinks, URLs and file paths. Hovering no longer previews a link.
+  A program tracking the mouse receives the click as it would over plain
+  text. Call `term.SetLinkClickEnabled(false)` to disable link clicks in a
+  running terminal and `term.SetLinkClickEnabled(true)` to restore them.
 - `OpenLink` takes the links Command+click opens, on the main thread,
   and with it file paths printed as text too (`/abs/path`, `~/notes.md`,
   `./a.go`, `src/app.go:12:3`, `main.go:250`, `app.ts(12,3)`,
@@ -565,6 +570,10 @@ term, err := terminal.New(terminal.Options{Font: terminal.Font{
   setting, as Ghostty does. Without it, text is as AppKit draws it:
   smoothed more the lighter it is, while the user leaves smoothing on. It
   changes nothing on Linux and Windows, as in Ghostty.
+- `Antialiased` draws text without Core Text's font smoothing, thinner,
+  whatever the system's setting: light text on a dark background then
+  looks as in Ghostty without `font-thicken`. It changes nothing on Linux
+  and Windows.
 
 `SetFont` changes the font of a running terminal; the grid then takes the
 new size of its cells.

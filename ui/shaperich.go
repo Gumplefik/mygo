@@ -137,8 +137,8 @@ func shapeRich(sys *text.System, spans []Span, ts text.Style, shape TextShape) *
 		b.WriteString(sp.Text)
 		end += utf8.RuneCountInString(sp.Text)
 		look := resolved(sp.Style)
-		run := sp.run(&look, end)
-		if k := len(runs) - 1; k >= 0 && sameFont(runs[k], run) {
+		run := boxRun(spans, i, sp.run(&look, end))
+		if k := len(runs) - 1; k >= 0 && (!run.Slice || run.OpenStart) && sameFont(runs[k], run) {
 			runs[k].End = end
 		} else {
 			runs = append(runs, run)

@@ -62,6 +62,7 @@ const (
 	cairoHintStyleSlight       = 2
 	cairoHintStyleMedium       = 3
 	cairoHintStyleFull         = 4
+	cairoHintMetricsOff        = 1
 	cairoHintMetricsOn         = 2
 	cairoStatusSuccess         = 0
 	fcResultMatch              = 0
@@ -471,6 +472,9 @@ type pangoEngine struct {
 	// The cairo antialiasing, hint style and subpixel order of the
 	// desktop's settings (setFontRendering), as GTK has its labels draw.
 	antialias, hintStyle, subpixels int32
+	// hintMetrics fits metrics and glyph positions to whole pixels
+	// (applyOptions).
+	hintMetrics bool
 	// languages are the PangoLanguages of tags.
 	languages map[string]uintptr
 	// hanFamilies are the families fontconfig picks for the languages
@@ -511,10 +515,11 @@ func (e *pangoEngine) clearFastCaches() {
 
 // setFontRendering takes the desktop's settings (platform.FontRendering)
 // for the fonts made from now on.
-func (e *pangoEngine) setFontRendering(antialias, hinting, subpixels string) {
-	e.antialias = map[string]int32{"none": cairoAntialiasNone, "gray": cairoAntialiasGray, "subpixel": cairoAntialiasSubpixel}[antialias]
-	e.hintStyle = map[string]int32{"none": cairoHintStyleNone, "slight": cairoHintStyleSlight, "medium": cairoHintStyleMedium, "full": cairoHintStyleFull}[hinting]
-	e.subpixels = map[string]int32{"rgb": 1, "bgr": 2, "vrgb": 3, "vbgr": 4}[subpixels]
+func (e *pangoEngine) setFontRendering(r fontRendering) {
+	e.antialias = map[string]int32{"none": cairoAntialiasNone, "gray": cairoAntialiasGray, "subpixel": cairoAntialiasSubpixel}[r.antialias]
+	e.hintStyle = map[string]int32{"none": cairoHintStyleNone, "slight": cairoHintStyleSlight, "medium": cairoHintStyleMedium, "full": cairoHintStyleFull}[r.hinting]
+	e.subpixels = map[string]int32{"rgb": 1, "bgr": 2, "vrgb": 3, "vbgr": 4}[r.subpixels]
+	e.hintMetrics = r.hintMetrics
 	e.applyOptions()
 	e.clearFastCaches()
 	for _, sf := range e.scaled {
@@ -523,20 +528,27 @@ func (e *pangoEngine) setFontRendering(antialias, hinting, subpixels string) {
 	clear(e.scaled)
 }
 
-// applyOptions gives the context GTK's font options for labels: the
-// desktop's antialiasing, hint style and subpixel order, metrics hinted
-// to whole pixels, and glyphs on whole pixels.
+// applyOptions gives the context the font options GTK gives its labels
+// (update_pango_context): the antialiasing, hint style and subpixel order
+// of setFontRendering, and, if hintMetrics, metrics hinted to whole
+// pixels and glyphs on whole pixels, as GTK 3 and GTK 4's manual font
+// rendering with gtk-hint-font-metrics; else neither, as GTK 4's
+// automatic font rendering, its default since 4.16 (#4137).
 func (e *pangoEngine) applyOptions() {
 	l := &pangoLib
 	opts := l.cairoFontOptionsCreate()
 	l.cairoFontOptionsAntialias(opts, e.antialias)
 	l.cairoFontOptionsHintStyle(opts, e.hintStyle)
 	l.cairoFontOptionsSubpixel(opts, e.subpixels)
-	l.cairoFontOptionsHintMets(opts, cairoHintMetricsOn)
+	metrics, round := int32(cairoHintMetricsOff), gFalse
+	if e.hintMetrics {
+		metrics, round = cairoHintMetricsOn, gTrue
+	}
+	l.cairoFontOptionsHintMets(opts, metrics)
 	l.contextSetFontOptions(e.context, opts)
 	l.cairoFontOptionsDestroy(opts)
 	if l.contextSetRoundPositions != nil {
-		l.contextSetRoundPositions(e.context, int32(gTrue))
+		l.contextSetRoundPositions(e.context, int32(round))
 	}
 }
 
@@ -592,9 +604,9 @@ func newPango() (*pangoEngine, error) {
 	}
 	e.context = l.fontMapCreateContext(e.fontMap)
 	pinLCDFilter()
-	// Until the app has the desktop's settings, GDK's defaults on X11
-	// without a settings daemon: grayscale antialiasing, medium hinting.
-	e.antialias, e.hintStyle = cairoAntialiasGray, cairoHintStyleMedium
+	// Until the app has the desktop's settings, GTK 4's automatic font
+	// rendering: grayscale antialiasing, slight hinting, unhinted metrics.
+	e.antialias, e.hintStyle = cairoAntialiasGray, cairoHintStyleSlight
 	e.applyOptions()
 	return e, nil
 }
@@ -1464,9 +1476,15 @@ func (e *pangoEngine) textParams() (scene.TextParams, bool) {
 	return scene.TextParams{}, e.antialias == cairoAntialiasSubpixel
 }
 
-// positions puts glyphs on whole pixels, as GTK does: Pango rounds their
-// positions, and labels sit on whole pixels.
-func (e *pangoEngine) positions(*Font, float32, bool) (int, bool) { return 1, true }
+// positions puts glyphs where GTK does: on whole pixels where Pango
+// rounds their positions (hintMetrics), else at the nearest of four
+// positions a pixel, as GSK draws hinted glyphs.
+func (e *pangoEngine) positions(*Font, float32, bool) (int, bool) {
+	if e.hintMetrics {
+		return 1, true
+	}
+	return 4, true
+}
 
 // decorate places underlines and strikethroughs as GTK draws a label's
 // (PangoRenderer): at the positions and thicknesses of the run's font,
@@ -1494,7 +1512,10 @@ func (e *pangoEngine) decorate(r decoRange) []Stroke {
 			}
 			x0, x1 = ink0, ink1
 		}
-		st := Stroke{X0: (r.x + x0) * s, X1: (r.x + x1) * s, Top: base - top*s, Bottom: base - top*s + thick*s}
+		// On whole device pixels, as GSK fills the rectangles PangoRenderer
+		// gives it: unhinted metrics put them between pixels.
+		y0 := float32(math.Round(float64(base - top*s)))
+		st := Stroke{X0: (r.x + x0) * s, X1: (r.x + x1) * s, Top: y0, Bottom: y0 + max(float32(math.Round(float64(thick*s))), 1)}
 		// Runs whose lines meet make one, as PangoRenderer draws them.
 		if n := len(out); n > 0 && out[n-1].Top == st.Top && out[n-1].Bottom == st.Bottom {
 			out[n-1].X1 = max(out[n-1].X1, st.X1)
@@ -1522,8 +1543,15 @@ func (e *pangoEngine) ink(f *Font, id uint32) (a, b float32, ok bool) {
 	return float32(ink.x) / pangoScale, float32(ink.x+ink.width) / pangoScale, true
 }
 
-// baseline is the whole pixel at or above y, as a GTK label's.
-func (e *pangoEngine) baseline(y float32) float32 { return float32(math.Floor(float64(y) + 1e-3)) }
+// baseline is the whole pixel a GTK label's baseline is on: the nearest,
+// as GSK rounds where it draws glyphs, or, where metrics are hinted
+// (hintMetrics), the one at or above y, as GTK 3.
+func (e *pangoEngine) baseline(y float32) float32 {
+	if !e.hintMetrics {
+		return nearest(y)
+	}
+	return float32(math.Floor(float64(y) + 1e-3))
+}
 
 func (e *pangoEngine) glyph(f *Font, id uint32, scale, dx float32, _ Shade, subpixel bool) bitmap {
 	return e.hinted(f, id, scale, dx, subpixel, true)

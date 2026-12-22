@@ -285,6 +285,12 @@ func (p *Painter) ShapeText(s string, st style.Attr, width float32) *TextLayout 
 	return p.e.ctx.ShapeText(s, st, width)
 }
 
+// ShapeRichText lays spans out as Context.ShapeRichText does, in the
+// painter's text system: the window's, or that of RenderDraw.
+func (p *Painter) ShapeRichText(spans []Span, st style.Attr, width float32) *TextLayout {
+	return p.e.ctx.ShapeRichText(spans, st, width)
+}
+
 // ElementEffect draws an element in place of the element as it is, from
 // its content, rendered with its children into a layer of its own
 // (Element.Effect): a shader of package ui/shader (shader.Effect).
@@ -660,6 +666,10 @@ func (p *Painter) paintLayer(id nodeID, st *effectState, x, y float32) (inLayer 
 		if slideOnly && hasLayerBlocker(ls) {
 			st.apart = true
 			p.flatten(id, st)
+			// What is inside painted into the layer just now, whose scene
+			// its ranges are of, though the layer never drew before: it
+			// paints anew in the window's.
+			e.forgetPaint(id)
 			return false
 		}
 		st.stale = false

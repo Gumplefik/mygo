@@ -377,6 +377,20 @@ ui.Spans([]ui.Span{
 })
 ```
 
+Spans side by side with the same nonzero `Box` are one inline box, as
+the runs of one HTML element are: its `Padding` and rounded corners go
+only at the two ends of the group, not between the spans nor where a
+line breaks inside it (CSS's `box-decoration-break: slice`), so that a
+word made bold in a code span keeps one background:
+
+```go
+code := s.Of(s.Font("monospace"), s.Background(s.Palette.Surface), s.Radius(4), s.PaddingX(4))
+ui.Spans([]ui.Span{
+	{Text: "go test ", Style: code, Box: 1},
+	{Text: "-run", Style: s.Of(code, s.FontWeight(s.Bold)), Box: 1},
+})
+```
+
 A `ui.Span` is not comparable with `==`.
 
 A `RichText` inside a `RichText` continues its paragraph too, as HTML's

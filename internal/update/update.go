@@ -353,8 +353,7 @@ func ExtractArchive(r io.Reader, dir string) error {
 				return err
 			}
 		case tar.TypeSymlink:
-			resolved := path.Join(path.Dir(name), hdr.Linkname)
-			if path.IsAbs(hdr.Linkname) || !fs.ValidPath(resolved) {
+			if !safeLinkTarget(name, hdr.Linkname) {
 				return fmt.Errorf("update archive link %q points outside the app", hdr.Name)
 			}
 			if err := root.MkdirAll(filepath.Dir(target), 0o755); err != nil {
@@ -367,4 +366,16 @@ func ExtractArchive(r io.Reader, dir string) error {
 			return fmt.Errorf("unsupported entry in update archive: %q", hdr.Name)
 		}
 	}
+}
+
+// safeLinkTarget reports whether a symlink at entryPath pointing to target
+// stays within the app directory on both Unix and Windows.
+func safeLinkTarget(entryPath, target string) bool {
+	if target == "" || strings.Contains(target, "\\") || path.IsAbs(target) {
+		return false
+	}
+	if len(target) >= 2 && target[1] == ':' && (target[0] >= 'a' && target[0] <= 'z' || target[0] >= 'A' && target[0] <= 'Z') {
+		return false
+	}
+	return fs.ValidPath(path.Join(path.Dir(entryPath), target))
 }

@@ -1039,6 +1039,24 @@ func inspectUntracked() {
 	u.seen[at]++
 }
 
+// inspStrayPlaces are the places that placed a scroll container's child
+// from outside it, each logged once.
+var inspStrayPlaces map[string]bool
+
+// inspectStrayPlace logs, once for each place, an Element.Place of a
+// scroll container's child by a Placer outside the container.
+func inspectStrayPlace() {
+	at := untrackedAt()
+	if at == "" || inspStrayPlaces[at] {
+		return
+	}
+	if inspStrayPlaces == nil {
+		inspStrayPlaces = map[string]bool{}
+	}
+	inspStrayPlaces[at] = true
+	log.Printf("mygo: %s places the child of a scroll container from a Placer outside it: the container does not scroll over it, and lays it out again as its style says (place the scroll container, and give its child a Placer of its own)", at)
+}
+
 // inspOwnedWrites are the places that wrote signals in owned scopes, in
 // windows: each once, in order, with how many times.
 var inspOwnedWrites struct {

@@ -131,6 +131,8 @@ type spanBuilder struct {
 	// codeEnd is the size of the last span when it is code, whose margin
 	// at its end the text after it sets (Theme.InlineCodeMargin), else 0.
 	codeEnd float32
+	// codeBox distinguishes adjacent code elements from pieces of one.
+	codeBox uint32
 }
 
 // coloredLink is the color Options.LinkColor gave a link to dest.
@@ -160,6 +162,7 @@ func (sb *spanBuilder) build(p *para, base spanStyle) {
 	sb.style = base
 	sb.cur, sb.curLink = nil, 0
 	sb.codeEnd = 0
+	sb.codeBox = 0
 	sb.inlines(0, len(sb.in), base)
 }
 
@@ -307,7 +310,12 @@ func (sb *spanBuilder) addSpan(text string, src, end int, exact bool, s spanStyl
 		opt(size != 0, style.FontSize(size)), opt(font != "", style.Font(font)),
 		opt(bg.IsSet(), style.Background(bg)), opt(bg.IsSet() && radius > 0, style.Radius(radius)),
 		opt(color.IsSet(), style.TextColor(color)))
+	var box uint32
 	if s.code {
+		if pad := th.em(th.InlineCodePadding); pad > 0 {
+			box = sb.codeBox + 1
+			st = style.Of(st, style.PaddingX(pad))
+		}
 		st = sb.codeMargin(st, size)
 	} else {
 		r, _ := utf8.DecodeRuneInString(text)
@@ -325,7 +333,7 @@ func (sb *spanBuilder) addSpan(text string, src, end int, exact bool, s spanStyl
 	} else if s.inLink && !s.pendingLink {
 		link = sb.linkOf()
 	}
-	p.spans = append(p.spans, ui.Span{Text: text, Style: st})
+	p.spans = append(p.spans, ui.Span{Text: text, Style: st, Box: box})
 	p.marks = append(p.marks, runMark{rune: p.runes, src: src, end: end, exact: exact})
 	p.runes += utf8.RuneCountInString(text)
 	if k := len(p.pieces) - 1; k >= 0 && p.pieces[k].obj == 0 && p.pieces[k].link == link {
@@ -352,7 +360,7 @@ func (sb *spanBuilder) codeMargin(st style.Attr, size float32) style.Attr {
 	if sb.codeEnd == 0 {
 		if k := len(sb.p.spans) - 1; k >= 0 {
 			r, _ := utf8.DecodeLastRuneInString(sb.p.spans[k].Text)
-			if m := sb.codeRoom(r, size); m > 0 {
+			if m := sb.codeRoom(r, size, false); m > 0 {
 				st = style.Of(st, style.MarginStart(m))
 			}
 		}
@@ -367,26 +375,57 @@ func (sb *spanBuilder) endCode(r rune) {
 	if sb.codeEnd == 0 {
 		return
 	}
-	if m, k := sb.codeRoom(r, sb.codeEnd), len(sb.p.spans)-1; m > 0 && k >= 0 {
+	if m, k := sb.codeRoom(r, sb.codeEnd, true), len(sb.p.spans)-1; m > 0 && k >= 0 {
 		sp := &sb.p.spans[k]
 		sp.Style = style.Of(sp.Style, style.MarginEnd(m))
 	}
 	sb.codeEnd = 0
 }
 
-// codeRoom returns the margin of code of the size beside r: room for its
+// codeRoom returns the margin of code of the size beside r, which comes
+// after the code when after is set, else before it: room for its
 // background and Theme.InlineCodeMargin past it, as CSS's text-autospace
 // spaces ideographs from Latin letters. A space beside it is room
 // enough, and punctuation, as a parenthesis or a comma, has its own: it
-// keeps only the background from covering it.
-func (sb *spanBuilder) codeRoom(r rune, size float32) float32 {
+// keeps only the background from covering it. Full-width punctuation
+// has room only on one side of its cell, as JLREQ and CLREQ set it,
+// which put no space between it and Latin text since that half of the
+// cell is blank: on the side its ink faces the code, it gets the margin
+// of an ideograph (#4086).
+func (sb *spanBuilder) codeRoom(r rune, size float32, after bool) float32 {
+	// Explicit padding already holds the background.
+	if sb.th.InlineCodePadding > 0 {
+		size = 0
+	}
 	switch {
 	case unicode.IsSpace(r):
 		return 0
-	case unicode.IsPunct(r):
+	case unicode.IsPunct(r) && !wideInk(r, after):
 		return size * codeHug
 	}
 	return size*codeHug + sb.th.em(sb.th.InlineCodeMargin)
+}
+
+// wideInk reports whether r is full-width punctuation whose ink reaches
+// the side of its cell that faces code before it, when after is set, or
+// after it: an opening bracket draws in the end half of its cell; a
+// closing bracket, a comma, a full stop, a colon, a semicolon, an
+// exclamation or a question mark in the start half, as Chinese fonts
+// draw the last four; other full-width punctuation, as a wave dash,
+// across it. Katakana's middle dot, in the middle with room on both
+// sides, is not in these blocks.
+func wideInk(r rune, after bool) bool {
+	if !(r >= 0x3000 && r <= 0x303F || r >= 0xFE10 && r <= 0xFE1F ||
+		r >= 0xFE30 && r <= 0xFE4F || r >= 0xFF01 && r <= 0xFF60) {
+		return false
+	}
+	switch {
+	case unicode.Is(unicode.Ps, r) || unicode.Is(unicode.Pi, r):
+		return !after
+	case unicode.Is(unicode.Pe, r) || unicode.Is(unicode.Pf, r) || strings.ContainsRune("、。，．：；！？︐︑︒︓︔︕︖﹐﹑﹒﹔﹕﹖﹗", r):
+		return after
+	}
+	return true
 }
 
 // linkOf returns 1 + the index of the paraLink of the link being built,
@@ -478,6 +517,9 @@ func (sb *spanBuilder) inlines(from, to int, s spanStyle) {
 			sb.inLink(n, dest, func() { sb.addText(n, exact, cs) })
 		case parser.Code:
 			cs := sb.htmlStyle(s)
+			if !cs.code {
+				sb.codeBox++
+			}
 			cs.code = true
 			// The code's text is its source's bytes but for the spaces
 			// stripped at its ends and line endings as spaces.
@@ -726,6 +768,9 @@ func (sb *spanBuilder) inlineHTML(n *parser.Inline, s spanStyle) bool {
 			}
 		}
 	} else if !strings.HasSuffix(tag, "/>") {
+		if (t == "code" || t == "kbd" || t == "samp") && !sb.htmlStyle(s).code {
+			sb.codeBox++
+		}
 		sb.html = append(sb.html, t)
 	}
 	return true

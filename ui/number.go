@@ -49,7 +49,7 @@ func NumberInput(value *Signal[float64], lo, hi, step float64, options ...Number
 	text := NewSignal(format(value.Peek()))
 	// shown is the value the text was last made from, or that typing set.
 	shown := value.Peek()
-	row := c.add(kindBox).baseStyle(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(4), style.NoShrink(true)).Role(RoleGroup)
+	row := c.add(kindBox).baseStyle(style.Direction(style.Horizontal), style.Align(style.Stretch), style.Gap(4), style.NoShrink(true)).Role(RoleGroup)
 	set := func(v float64) {
 		shown = v
 		setByUser(c.e, row.id, value, v)
@@ -73,7 +73,7 @@ func NumberInput(value *Signal[float64], lo, hi, step float64, options ...Number
 	row.Children(func() {
 		in := TextInput(text)
 		// Assistive technology learns the step Up and Down move it by.
-		in.Style(style.Width(80), style.MinWidth(0)).Step(step)
+		in.Style(style.Width(80), style.MinWidth(0), style.MinHeight(0)).Step(step)
 		// Named by the row's Label.
 		r := c.e.relOf(in.id)
 		r.label, r.labelOwn = row, true
@@ -234,7 +234,7 @@ func DecimalInput(value *Signal[string], lo, hi, step string) Element {
 	text := NewSignal(display(value.Peek()))
 	fault := NewSignal(decimalFine)
 	shown := value.Peek()
-	row := c.add(kindBox).baseStyle(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(4), style.NoShrink(true)).Role(RoleGroup)
+	row := c.add(kindBox).baseStyle(style.Direction(style.Horizontal), style.Align(style.Stretch), style.Gap(4), style.NoShrink(true)).Role(RoleGroup)
 	set := func(v *big.Int) {
 		if d.min != nil && v.Cmp(d.min) < 0 {
 			v = d.min
@@ -280,7 +280,7 @@ func DecimalInput(value *Signal[string], lo, hi, step string) Element {
 	})
 	row.Children(func() {
 		in := TextInput(text)
-		in.Style(style.Width(80), style.MinWidth(0)).Step(decimalFloat(d.unit, d.scale))
+		in.Style(style.Width(80), style.MinWidth(0), style.MinHeight(0)).Step(decimalFloat(d.unit, d.scale))
 		// What is wrong marks the input invalid, which shows its border
 		// in the Danger color, and says why: assistive technology reads
 		// it, and a Field shows it below the input.

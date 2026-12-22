@@ -1879,6 +1879,12 @@ func TestFont(t *testing.T) {
 	} else if runtime.GOOS != "darwin" && thick != ink {
 		t.Errorf("thickening changed text off macOS: ink %d, else %d", thick, ink)
 	}
+	_, _, flat := render(Font{Antialiased: true})
+	if runtime.GOOS == "darwin" && flat > ink*97/100 {
+		t.Errorf("antialiased text has ink %d, else %d", flat, ink)
+	} else if runtime.GOOS != "darwin" && flat != ink {
+		t.Errorf("antialiasing changed text off macOS: ink %d, else %d", flat, ink)
+	}
 	if got := featureList([]string{"-calt", "+ss01", " cv05=2 ", "liga=0", ""}); got != "calt=0,ss01,cv05=2,liga=0" {
 		t.Errorf("features are %q", got)
 	}
@@ -2139,6 +2145,60 @@ func TestCloseKillsWhatIgnoresHangups(t *testing.T) {
 	case <-term.Done():
 	case <-time.After(time.Minute): // a hang guard: Close kills it after 2 s
 		t.Fatal("Done was not closed: the program outlived Close")
+	}
+}
+
+func TestSetLinkClickEnabled(t *testing.T) {
+	loadLib(t)
+	conn := newPipe()
+	var opened []string
+	term, err := New(Options{Conn: conn, DisableLinkClick: true, OpenLink: func(link string) bool {
+		opened = append(opened, link)
+		return true
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer term.Close()
+	term.Feed([]byte("plain text\x1b[?1000h\x1b[?1006h"))
+	tt := newTester(func() { show(term) }, 400, 200)
+	defer tt.Close()
+	x, y := cellCenter(term, 2, 0)
+	tt.HoldModifiers(ui.Cmd)
+	tt.ClickAt(x, y)
+	want := conn.take(term)
+	if want == "" {
+		t.Fatal("no mouse report over plain text")
+	}
+
+	const url = "https://example.org"
+	term.Feed([]byte("\r" + url))
+	tt.Frame()
+	checkDisabled := func() {
+		t.Helper()
+		if link, _, _ := term.HoveredLink(); link != "" || tt.Cursor() == style.CursorPointer {
+			t.Errorf("disabled link hovered: %q, cursor %v", link, tt.Cursor())
+		}
+		tt.ClickAt(x, y)
+		if got := conn.take(term); got != want {
+			t.Errorf("click over URL sent %q, want %q as over plain text", got, want)
+		}
+	}
+	checkDisabled()
+	term.SetLinkClickEnabled(true)
+	tt.Frame()
+	if link, _, _ := term.HoveredLink(); link != url || tt.Cursor() != style.CursorPointer {
+		t.Errorf("enabled link hovered: %q, cursor %v", link, tt.Cursor())
+	}
+	tt.ClickAt(x, y)
+	if got := conn.take(term); got != "" {
+		t.Errorf("opening a link sent %q", got)
+	}
+	term.SetLinkClickEnabled(false)
+	tt.Frame()
+	checkDisabled()
+	if !slices.Equal(opened, []string{url}) || len(tt.OpenedURLs()) != 0 {
+		t.Errorf("handler opened %q, system opened %q", opened, tt.OpenedURLs())
 	}
 }
 

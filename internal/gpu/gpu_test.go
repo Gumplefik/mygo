@@ -818,6 +818,8 @@ func TestBandsCoverWhatDraws(t *testing.T) {
 			cases = append(cases, gputest.RingCase{Name: fmt.Sprint("shadow case ", i), Scene: gputest.ShadowPanelScene(c)})
 		}
 	}
+	// Short shapes, drawn without bands across their corners.
+	cases = append(cases, gputest.RingCase{Name: "panes", Scene: gputest.PanesScene()})
 	for _, c := range cases {
 		var split, whole Builder
 		whole.NoRingSplit, whole.NoShadowSplit = true, true
@@ -1043,9 +1045,10 @@ func TestJoinBatches(t *testing.T) {
 	s.Ops = append(s.Ops, scene.Op{Kind: scene.OpFill, Rect: scene.Rect{X: 0, Y: 50, W: 300, H: 200}, Color: scene.Color{G: 200, A: 200}},
 		scene.Op{Kind: scene.OpFill, Rect: box(10, 60), Color: red, Border: scene.Uniform(1), BorderColor: red},
 		scene.Op{Kind: scene.OpShadow, Rect: box(40, 60), Color: scene.Color{A: 60}, Blur: 4},
-		// A clip reaching out of the frame: another scissor rectangle.
+		// A clip reaching out of the frame and cutting the fill: another
+		// scissor rectangle.
 		scene.Op{Kind: scene.OpPushClip, Rect: scene.Rect{X: 380, Y: 100, W: 50, H: 50}},
-		scene.Op{Kind: scene.OpFill, Rect: box(385, 110), Color: red},
+		scene.Op{Kind: scene.OpFill, Rect: box(370, 110), Color: red},
 		scene.Op{Kind: scene.OpPopClip},
 		// A transformed fill joins as the general class: every path.
 		scene.Op{Kind: scene.OpFill, Rect: box(200, 60), Color: red},

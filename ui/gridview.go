@@ -131,6 +131,7 @@ func GridView[T any, K comparable, V ListValue[T]](items V, key func(T) K, cell 
 		for id := e.n(r.node).first; id != 0; {
 			next := e.n(id).next
 			if cr := g.cellOf(id); cr != nil {
+				e.n(id).painted = false
 				e.detach(id)
 				cr.parked = true
 				g.parked = append(g.parked, cr)
@@ -156,14 +157,23 @@ func GridView[T any, K comparable, V ListValue[T]](items V, key func(T) K, cell 
 	g.ch = &choice[K]{
 		e:     e,
 		owner: el.id,
+		scope: v.owner,
 		count: func() int { return len(g.items) },
 		key:   func(i int) K { return key(g.items[i]) },
 		gen:   func() uint32 { return g.gen },
 		show:  func(i int) { v.show(i/g.cols, 0) },
 		step:  g.step,
 	}
-	el.OnFocus(func(on bool) { g.focus.Set(on) })
-	el.OnKey(func(k KeyEvent) bool { return g.ch.keyDown(k) || v.pageKeys(k) })
+	el.OnFocus(func(on bool) {
+		g.ch.focusIn(on)
+		g.focus.Set(on)
+	})
+	el.OnKey(func(k KeyEvent) bool {
+		if e.focused != el.id && e.editor() != nil {
+			return false
+		}
+		return g.ch.keyDown(k) || v.pageKeys(k)
+	})
 	// The menu key opens the menu of the item chosen.
 	e.x(el.id).widget = g
 	if e.rowMenu == nil {
@@ -246,6 +256,9 @@ func (g *GridElement[T, K]) placeCell(c *Context, row nodeID, j int, same func(a
 	}
 	// Kept: into its place in row, at its index.
 	cr.parked, cr.placed = false, g.gen
+	if e.n(cr.node).parent != row {
+		e.n(cr.node).painted = false
+	}
 	e.unlink(cr.node)
 	e.insert(row, cr.node, 0)
 	cr.item = item
@@ -385,6 +398,7 @@ type gridCell[T any, K comparable] struct {
 
 func (c gridCell[T, K]) index() int       { return c.r.index() }
 func (c gridCell[T, K]) selected() bool   { return c.ch.chosen(c.k) }
+func (c gridCell[T, K]) focused() bool    { return c.ch.focused(c.k) }
 func (c gridCell[T, K]) element() Element { return c.el }
 
 // step is how the keys move through the cells, in two directions.
@@ -439,7 +453,7 @@ func (g *GridElement[T, K]) CellSize(minWidth, height float32) *GridElement[T, K
 // sel holds its key, which the app may set too: a key no item has chooses
 // none.
 func (g *GridElement[T, K]) Select(sel *Signal[K]) *GridElement[T, K] {
-	g.ch.sel, g.ch.appSel = sel, true
+	g.ch.sel, g.ch.appSel, g.ch.keyRow = sel, true, nil
 	if g.ch.set == nil {
 		g.ch.selector = NewSelector[K](sel)
 	}

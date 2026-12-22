@@ -88,6 +88,14 @@ type engine struct {
 	// byFinger says a finger pressed last, not the mouse, and no key was
 	// typed since: what it focuses shows an on-screen keyboard.
 	byFinger bool
+	// liftFocus is where a finger's press moves the focus from a text
+	// input once it lifts in a tap (pointerUp), as a mobile browser moves
+	// it after touchend: the keyboard does not hide, moving what it held
+	// up from under the finger, before the tap clicks what it pressed.
+	liftFocus struct {
+		on       bool
+		id, from nodeID
+	}
 	// lastTouch says the last pointer event was a finger's: a finger
 	// hovers nothing, and only a mouse or a trackpad, as on a tablet,
 	// shows scroll bars by being over them.
@@ -312,6 +320,8 @@ type engine struct {
 	// focusVisible says the focus came from the keyboard.
 	focusVisible bool
 	pointer      Point
+	pressAt      Point
+	pressBy      PointerType
 	pointerIn    bool
 	mods         Modifiers
 	cursor       style.CursorShape
@@ -518,6 +528,11 @@ type engine struct {
 	// fstats measures frames for MYGO_FRAME_STATS, nil while it is unset.
 	fstats  *frameStats
 	gesture pointerGesture
+	// looked is the source of the value dragged whose copy paints now
+	// with its DragLook, which look is, merged over its style
+	// (paintStyle); 0 for none.
+	looked nodeID
+	look   *cstyle
 	// touch is what fingers do on a touch screen (touch.go): panning and
 	// flinging what scrolls, long presses, pulls to refresh. It is nil
 	// where no touch screen is (newTouch), on desktops, which link none
@@ -609,8 +624,13 @@ type engine struct {
 	// paints, which go on once it painted: painting clears what it marked.
 	painting   bool
 	paintMarks []paintMark
-	now        time.Time
-	closed     bool
+	// canvasDraws are the canvases drawn as the paint's try painted, each
+	// with how to draw it again, and canvasRedo those of the try before:
+	// a try that paints again, as the atlases filled, draws again those
+	// its Draw functions do not, as one that draws its canvas once.
+	canvasDraws, canvasRedo []canvasDraw
+	now                     time.Time
+	closed                  bool
 	// closing says the window closed during a frame, as a close button's
 	// Draw or a layout callback closing it, or during an event, as a
 	// click's handler closing it where the window closes at once (GTK):
@@ -757,6 +777,13 @@ type backSwiper interface {
 // newTouch makes what fingers do in a window, where the platform has
 // touch screens (enableTouch): nil elsewhere.
 var newTouch func(e *engine) toucher
+
+// touchOnDemand has a window follow fingers once the first one lands, on
+// desktops whose backend sends fingers as Touch: true pointer events
+// (Windows, touch_windows.go): mice there keep the desktop's ways until a
+// finger comes. Nil elsewhere, so that the desktops without it link none
+// of touch.go.
+var touchOnDemand func(e *engine)
 
 // host is what the engine draws on: a window's surface, or a Tester's.
 type host interface {
@@ -1977,6 +2004,27 @@ func (el Element) OnShortcut(mods Modifiers, key Key, fn func()) Element {
 func (el Element) OnFocus(fn func(bool)) Element {
 	if id := el.node(); id != 0 {
 		el.c.e.x(id).onFocus = fn
+	}
+	return el
+}
+
+// Baseline puts the element's baseline y DIPs below its top, where a row
+// aligned by its baselines (s.Align(s.Baseline)) lines it up, in place of
+// that of its first line of text or its first child: an icon beside text
+// declares where the text's baseline goes through it, as SF Symbols do.
+//
+//	ui.Box().Style(s.Width(13), s.Height(13)).Baseline(11.1)
+func (el Element) Baseline(y float32) Element {
+	if id := el.node(); id != 0 {
+		e := el.c.e
+		x := e.x(id)
+		if x.hasBaseline && x.ownBaseline == y {
+			return el
+		}
+		x.ownBaseline, x.hasBaseline = y, true
+		if p := e.n(id).parent; p != 0 {
+			e.relayout(p)
+		}
 	}
 	return el
 }

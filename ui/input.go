@@ -485,6 +485,9 @@ func (e *engine) event(ev platform.SurfaceEvent) bool {
 		e.pointerTime, e.tiltX, e.tiltY, e.twist = ev.Time, ev.TiltX, ev.TiltY, ev.Twist
 		e.lastTouch = ev.Touch
 	}
+	if ev.Touch && e.touch == nil && touchOnDemand != nil {
+		touchOnDemand(e)
+	}
 	if ev.Touch && e.touch != nil && ev.Kind >= platform.PointerMove && ev.Kind <= platform.PointerLeave && e.touch.pointer(&ev) {
 		// What a finger does beyond a press (touch.go): it pans, flings
 		// and long-presses.
@@ -963,6 +966,7 @@ func (e *engine) pointerDown(p Point, button, clicks int, mods Modifiers) {
 	last := e.countAt
 	e.countAt = noCount
 	e.menuRelease = nil
+	e.liftFocus.on = false
 	if e.tips != nil {
 		e.tips.pressed()
 	}
@@ -1036,7 +1040,16 @@ func (e *engine) pointerDown(p Point, button, clicks int, mods Modifiers) {
 	// The primary button's alone: the others, as one opening no context
 	// menu or a middle click, leave it.
 	if i := e.layerIndex(deep); button == 0 && !keep && (i < 0 || e.layers[i].flags&layerKeepFocus == 0) {
-		e.setFocus(focus, false)
+		if e.byFinger && e.focused != 0 && focus != e.focused && e.n(e.focused).flags&flagTextInput != 0 &&
+			(focus == 0 || e.n(focus).flags&flagTextInput == 0) {
+			// A finger takes the focus from a text input as it lifts in a
+			// tap (pointerUp), and leaves it there as it pans or the
+			// system takes it: the keyboard hiding would move what the
+			// finger is on from under it, and the tap click nothing.
+			e.liftFocus.on, e.liftFocus.id, e.liftFocus.from = true, focus, e.focused
+		} else {
+			e.setFocus(focus, false)
+		}
 	}
 	if target == 0 {
 		return
@@ -1045,6 +1058,11 @@ func (e *engine) pointerDown(p Point, button, clicks int, mods Modifiers) {
 		return
 	}
 	e.pressed, e.pressButton, e.pressMods = target, button, mods
+	e.pressAt = p
+	e.pressBy = e.ptr
+	if e.byFinger {
+		e.pressBy = PointerTouch
+	}
 	e.pressTaken = false
 	if e.pressChain != nil {
 		e.pressBuf = e.pressChain[:0]
@@ -1097,6 +1115,17 @@ func (e *engine) endPress() {
 // pointerUp releases a press, clicking what it pressed if the pointer is
 // still on it.
 func (e *engine) pointerUp(p Point, button int, canceled bool, mods Modifiers) {
+	if lf := e.liftFocus; lf.on {
+		e.liftFocus.on = false
+		if !canceled {
+			// After the click, unless it moved the focus itself.
+			defer func() {
+				if e.focused == lf.from && (lf.id == 0 || e.n(lf.id).flags&flagRemoved == 0) {
+					e.setFocus(lf.id, false)
+				}
+			}()
+		}
+	}
 	if p != e.pointer && (e.pressed != 0 || e.gesture != nil || e.barDrag.id != 0) {
 		// A release away from where the pointer last moved, as one the
 		// system sent no moves before, moves the press there first: a
@@ -1130,6 +1159,7 @@ func (e *engine) pointerUp(p Point, button int, canceled bool, mods Modifiers) {
 		return
 	}
 	e.pressed = 0
+	e.pressBy = PointerMouse
 	e.setState(id, statePressed, false)
 	if e.n(id).flags&flagRemoved != 0 {
 		return

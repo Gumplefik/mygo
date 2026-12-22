@@ -725,9 +725,9 @@ func TestWriteDeltas(t *testing.T) {
 	}))
 	defer srv.Close()
 	// Published: 1.1.0, and before it 1.0.0, a 2.0.0 that cannot be, and
-	// 0.9.0, whose archive is signed with another key.
+	// 0.9.0, whose archive is signed with another key, then two more.
 	published := update.Manifest{Version: "1.1.0"}
-	for _, v := range []string{"1.1.0", "1.0.0", "2.0.0", "0.9.0"} {
+	for _, v := range []string{"1.1.0", "1.0.0", "2.0.0", "0.9.0", "0.8.0", "0.7.0"} {
 		dir := filepath.Join(t.TempDir(), v)
 		entries := app(dir, v)
 		var archive bytes.Buffer
@@ -775,6 +775,9 @@ func TestWriteDeltas(t *testing.T) {
 		written, err := writeArchive(c, stage, "linux-amd64", entries)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if left, err := filepath.Glob(filepath.Join(stage, ".delta-*")); err != nil || len(left) != 0 {
+			t.Errorf("temporary archive directories left in stage: %v, %v", left, err)
 		}
 		var m update.Manifest
 		data, _ := os.ReadFile(written[len(written)-1])
@@ -831,6 +834,11 @@ func TestWriteDeltas(t *testing.T) {
 	}
 	if d := m.Deltas[0]; d.URL != srv.URL+"/app-1.1.0-to-1.2.0-linux-amd64.delta" || d.Size > m.Size/4 {
 		t.Errorf("delta %+v, archive of %d bytes", d, m.Size)
+	}
+	// More versions than concurrent downloads, with a failed one in the middle.
+	m, _ = build(5)
+	if deltas, _ := versions(m); !slices.Equal(deltas, []string{"1.1.0", "1.0.0", "0.8.0", "0.7.0"}) {
+		t.Errorf("5 bases: got deltas from %v", deltas)
 	}
 	m, _ = build(1)
 	if deltas, previous := versions(m); !slices.Equal(deltas, []string{"1.1.0"}) || previous != nil {

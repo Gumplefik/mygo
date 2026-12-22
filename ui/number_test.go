@@ -442,3 +442,22 @@ func TestDecimalInputWholeNumbers(t *testing.T) {
 		t.Errorf("typed 4.5: %q", v.Peek())
 	}
 }
+
+// The field and the step buttons are as tall as the row, whatever height the
+// app gives it, even one below the field's own.
+func TestNumberInputPartsMatchTheRowHeight(t *testing.T) {
+	v := NewSignal(5.0)
+	for _, h := range []float32{26, 40, 60} {
+		tt := NewTester(func() {
+			Column().Style(style.Padding(10), style.Align(style.Start)).Children(func() {
+				NumberInput(v, 0, 10, 1).Label("Count").Style(style.Height(h))
+			})
+		}, 400, 160)
+		row := tt.find("Count")
+		for child := tt.e.n(row).first; child != 0; child = tt.e.n(child).next {
+			if got := tt.e.windowRect(tt.e.shownBox(child)).H; got != h {
+				t.Fatalf("row height %v: a part is %v tall", h, got)
+			}
+		}
+	}
+}

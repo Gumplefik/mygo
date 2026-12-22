@@ -3,7 +3,8 @@ package richtext
 import (
 	"time"
 
-	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 )
 
 // blinkInterval is how long the caret shows, and then hides, as it
@@ -145,25 +146,22 @@ func abs32(v float32) float32 {
 // access tells assistive technology the editor's text, its selection,
 // and the formats of its runs, which screen readers read as bold,
 // italic, links and headings.
-func (ed *editor) access(n *platform.AccessNode) {
+// Its client tells whether it is read-only (ReadOnly).
+func (ed *editor) access(t *ui.AccessText) {
 	ed.sync()
-	n.Value = ed.text.String()
-	n.SelStart, n.SelEnd = ed.selection()
-	n.States |= platform.AccessMultiline
-	if ed.opts.ReadOnly {
-		n.States |= platform.AccessReadOnly
-	}
+	t.Value = ed.text.String()
+	t.SelStart, t.SelEnd = ed.selection()
 	if ed.text.Len() == 0 {
-		n.Placeholder = ed.opts.Placeholder
+		t.Placeholder = ed.opts.Placeholder
 	}
-	n.TextRuns = ed.accessRuns(n.TextRuns[:0])
+	t.Runs = ed.accessRuns(t.Runs[:0])
 }
 
 // accessRuns appends the runs of the text that have formats, as they
 // show: their fonts, colors and lines, links, and the headings they are
 // in. Neighbors alike are one run, or screen readers would announce a
 // change of format that is not.
-func (ed *editor) accessRuns(out []platform.AccessTextRun) []platform.AccessTextRun {
+func (ed *editor) accessRuns(out []ui.AccessTextRun) []ui.AccessTextRun {
 	lk := &ed.look
 	at := 0
 	seqEach(ed.text.seq(), 0, func(_ int, p *richPara) bool {
@@ -176,7 +174,7 @@ func (ed *editor) accessRuns(out []platform.AccessTextRun) []platform.AccessText
 			}
 			n := min(r.n, left)
 			rl, sp := lk.runLookOf(r.a, st)
-			run := platform.AccessTextRun{Start: at, End: at + n, Family: sp.Family, Size: sp.Size, Weight: sp.Weight,
+			run := ui.AccessTextRun{Start: at, End: at + n, Family: sp.Family, Size: sp.Size, Weight: style.Weight(sp.Weight),
 				Italic: sp.Italic, Underline: rl.under, Strikethrough: rl.strike, Link: r.a.Link, Heading: st.Heading}
 			if run.Family == "" && font.Family != lk.family {
 				run.Family = font.Family
@@ -185,17 +183,15 @@ func (ed *editor) accessRuns(out []platform.AccessTextRun) []platform.AccessText
 				run.Size = font.Size
 			}
 			if run.Weight == 0 && font.Weight > 0 {
-				run.Weight = font.Weight
+				run.Weight = style.Weight(font.Weight)
 			}
 			if rl.color.IsSet() {
-				c := ed.theme.Resolve(rl.color)
-				run.Color = [4]uint8{c.R, c.G, c.B, c.A}
+				run.Color = ed.theme.Resolve(rl.color)
 			}
 			if rl.bg.IsSet() {
-				c := ed.theme.Resolve(rl.bg)
-				run.Background = [4]uint8{c.R, c.G, c.B, c.A}
+				run.Background = ed.theme.Resolve(rl.bg)
 			}
-			if run != (platform.AccessTextRun{Start: run.Start, End: run.End}) {
+			if run != (ui.AccessTextRun{Start: run.Start, End: run.End}) {
 				if k := len(out) - 1; k >= 0 && out[k].End == run.Start && sameFormat(out[k], run) {
 					out[k].End = run.End
 				} else {
@@ -212,7 +208,7 @@ func (ed *editor) accessRuns(out []platform.AccessTextRun) []platform.AccessText
 }
 
 // sameFormat reports whether two runs have the same formats.
-func sameFormat(a, b platform.AccessTextRun) bool {
+func sameFormat(a, b ui.AccessTextRun) bool {
 	a.Start, a.End, b.Start, b.End = 0, 0, 0, 0
 	return a == b
 }

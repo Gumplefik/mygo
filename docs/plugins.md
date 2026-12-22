@@ -40,8 +40,8 @@ JavaScript package whose functions call them. The app uses the Go half with
   builds; `mygo-automation` is its command line client for agents.
 - [PermissionFlow](plugins/permissionflow.md): the permissions the system
   keeps for the user to give, such as Accessibility, Screen Recording and
-  the microphone: checked, asked for, and a guide to System Settings with
-  the app to drag into its list, after PermissionFlow. It is all Go.
+  the microphone: checked, asked for, and a guide to adding the app in
+  System Settings, after PermissionFlow. It is all Go.
 - [Render](plugins/render.md): videos of native UI, as Remotion makes
   them of pages: a view follows the number of each frame, drawn on the
   GPU and encoded with the system's encoders, with sound. It is all Go.

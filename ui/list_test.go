@@ -783,7 +783,7 @@ func TestListAccessibility(t *testing.T) {
 		List(ints(1000), self, textRow).RowHeight(20).Select(sel).Label("Rows").
 			RowLabel(func(i int) string { return fmt.Sprint("Item ", i) })
 	}, 300, 400)
-	tree := tt.Access()
+	tree := tt.accessTree()
 	var list *platform.AccessNode
 	items := 0
 	for k := range tree.Nodes {

@@ -90,15 +90,9 @@ type node struct {
 	// grp holds the states of the group around the node that it shows
 	// the group styles of (groupHover and the others), and whether it is
 	// a group or a group's dependent (groupIs, groupDep: groups.go).
-	grp     uint8
-	painted bool
-	// whole says that nothing of what it painted was left out for being
-	// out of view, so that it can be replayed translated.
-	whole bool
-	// fleeting says that it painted, itself or inside it, masks the atlas
-	// kept for that frame alone, as an icon the first time it shows,
-	// which the next frame draws over: it paints anew, not copied.
-	fleeting bool
+	grp        uint8
+	paintFlags uint8
+	painted    bool
 	// lcd tells that it painted on an opaque background, where its
 	// glyphs take subpixels (Painter.opaque): what it painted is copied
 	// only on one again.
@@ -156,6 +150,22 @@ const (
 	flagCollapsing
 )
 
+// Flags of a node's last paint (node.paintFlags).
+const (
+	// paintWhole says that nothing of what it painted was left out for
+	// being out of view, so that it can be replayed translated.
+	paintWhole uint8 = 1 << iota
+	// paintFleeting says that it painted, itself or inside it, masks the
+	// atlas kept for that frame alone, as an icon the first time it shows,
+	// which the next frame draws over: it paints anew, not copied.
+	paintFleeting
+	// paintKids says that it painted its children directly into the scene
+	// it painted into, rather than skipping them (invisible, faded out,
+	// clipped empty) or painting them into a layer: only then are their
+	// recorded ranges in prev under this node's base.
+	paintKids
+)
+
 // nodeExt is what some nodes have: handlers, names and the state of
 // widgets.
 type nodeExt struct {
@@ -174,6 +184,10 @@ type nodeExt struct {
 	// labelBy counts the node's Label calls: a binding of one sets the
 	// label only while no later call has named the node.
 	labelBy uint32
+	// placeholderBy counts the node's Placeholder calls, as labelBy
+	// counts its Label calls: a binding of one shows its placeholder only
+	// while no later call has set another (#4146).
+	placeholderBy uint32
 	// named says the app gave label (Label, or a Field around the
 	// element), which a text input's placeholder then leaves.
 	named bool
@@ -386,6 +400,10 @@ type nodeExt struct {
 	// baseline says the node's baseline is its parent's, whatever its
 	// parent aligns by: a check box's label, beside its box.
 	baseline bool
+	// ownBaseline, when hasBaseline, is where the element's baseline is
+	// below its top (Element.Baseline).
+	ownBaseline float32
+	hasBaseline bool
 	// setPlaceholder shows a placeholder in a field of MyGo's own whose
 	// element is not the text input itself (Element.Placeholder): a
 	// TokenField, a MultiSelect, a ShortcutRecorder.
@@ -635,8 +653,16 @@ func (e *engine) retire(id nodeID) {
 		// Retired already: once in the list of those to free.
 		return
 	}
-	if d, ok := e.gesture.(*dragger); ok && d.keep(id) {
-		return
+	if d, ok := e.gesture.(*dragger); ok {
+		if d.keep(id) {
+			return
+		}
+		// Its record goes with it, and what its closure holds, as the
+		// list of DragRows: no drag looks it up again.
+		delete(d.sources, id)
+	}
+	if dr := e.madeDrops(); dr != nil {
+		delete(dr.targets, id)
 	}
 	for c := e.n(id).first; c != 0; {
 		// The next sibling first: the cleanups retire runs may take c

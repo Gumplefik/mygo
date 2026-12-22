@@ -193,7 +193,7 @@ not import it link none of it.
 | -------- | ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | macOS    | AVFoundation (`AVPlayer`), decoding with VideoToolbox          | `CVPixelBuffer`s in NV12 backed by IOSurfaces, which Metal wraps as textures: no copy                                  |
 | Windows  | Media Foundation (`IMFMediaEngine`), decoding with DXVA        | textures in BGRA the engine converts into on its own Direct3D device and shares with the window's: a copy on the GPU   |
-| Linux    | GStreamer 1.x (`playbin`), decoding with VA-API where installed | NV12 planes, 1.5 bytes a pixel, which OpenGL uploads as they are and the shader converts                               |
+| Linux    | GStreamer 1.x (`playbin`), decoding with VA-API where installed | DMA-BUFs in NV12 from a decoder on the GPU (GStreamer 1.24 and later), which Vulkan imports: no copy; otherwise NV12 planes, 1.5 bytes a pixel, which the renderer uploads as they are and the shader converts |
 | Browsers | the video element                                             | the element, which WebGL uploads GPU to GPU                                                                            |
 
 `video.Open` opens a file, `video.OpenURL` a `file:`, `http:` or `https:`

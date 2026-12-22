@@ -11,8 +11,68 @@ import (
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
 
+	"github.com/egoist/mygo/i18n"
 	testwait "github.com/egoist/mygo/internal/wait"
 )
+
+func TestAccessibilityTitle(t *testing.T) {
+	if err := loadCore(); err != nil {
+		t.Fatal(err)
+	}
+	i18n.SetLocaleFunc(func() string { return "zh-Hans" })
+	t.Cleanup(func() { i18n.SetLocaleFunc(nil) })
+	want := "辅助功能"
+	if macOS273OrLater(macMajor, macMinor) {
+		want = "系统与 App 保护覆盖"
+	} else if macMajor == 27 {
+		want = "设备控制与数据访问"
+	}
+	if got := Accessibility.Title(); got != want {
+		t.Errorf("macOS %d.%d: Accessibility = %q, want %q", macMajor, macMinor, got, want)
+	}
+}
+
+// Check the dictionaries sent to AX without asking for any permissions.
+func TestAccessibilityOptions(t *testing.T) {
+	if err := loadCore(); err != nil {
+		t.Fatal(err)
+	}
+	checkTrust := axIsProcessTrustedWithOptions
+	t.Cleanup(func() { axIsProcessTrustedWithOptions = checkTrust })
+	var prompts []bool
+	axIsProcessTrustedWithOptions = func(options objc.ID) bool {
+		if macOS273OrLater(macMajor, macMinor) {
+			if axTarget == 0 || axAllApps == 0 || options.Send(sel("objectForKey:"), axTarget) != axAllApps {
+				t.Error("the check must target all apps")
+			}
+		}
+		prompt := options.Send(sel("objectForKey:"), axPrompt)
+		prompts = append(prompts, prompt != 0 && objc.Send[bool](prompt, sel("boolValue")))
+		return false
+	}
+	if st, err := Check(Accessibility); st != Denied || err != nil {
+		t.Fatalf("Check = %v, %v", st, err)
+	}
+	if st, err := Request(t.Context(), Accessibility); st != Denied || err != nil {
+		t.Fatalf("Request = %v, %v", st, err)
+	}
+	if len(prompts) != 3 || prompts[0] || prompts[1] || !prompts[2] {
+		t.Errorf("prompt flags = %v, want only the request to prompt", prompts)
+	}
+}
+
+func TestPickerDragWriter(t *testing.T) {
+	if err := loadCore(); err != nil {
+		t.Fatal(err)
+	}
+	withPool(func() {
+		f := flow{steps: true, app: "/Applications/My App #1 测试.app"}
+		url := f.dragWriter()
+		if !objc.Send[bool](url, sel("isFileURL")) || goString(url.Send(sel("path"))) != f.app {
+			t.Errorf("file picker received %q, want file URL for %q", goString(url.Send(sel("absoluteString"))), f.app)
+		}
+	})
+}
 
 func TestTCCStatus(t *testing.T) {
 	for _, tc := range []struct {

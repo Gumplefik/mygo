@@ -786,7 +786,10 @@ var heightEval = sa.Op{Name: "Height", Kind: sa.KindReactive, Bind: sa.BindEval,
 
 // MinWidth bounds the element's width from below. In a row, an
 // element shrinks no further than the Width it sets or its widest word,
-// or its MinWidth when set (CSS's min-width: auto).
+// or its MinWidth when set (CSS's min-width: auto). In a parent that
+// scrolls sideways, a percentage is of what the parent shows:
+// s.MinWidth(s.Fill) makes the element at least as wide as the
+// scrollport, and wider as its content needs, as CSS's min-width: 100%.
 func MinWidth[V LengthValue](v V) Attr {
 	if x, ok := lenOf(&minWidthOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
 		return x
@@ -804,7 +807,9 @@ var minWidthOp = sa.Op{Name: "MinWidth", Unit: sa.UMinWidth, WordSize: uint8(uns
 
 var minWidthEval = sa.Op{Name: "MinWidth", Kind: sa.KindReactive, Bind: sa.BindEval, Unit: sa.UMinWidth, Off: sa.OffMinWidth, Eval: evalLen}
 
-// MinHeight bounds the element's height from below.
+// MinHeight bounds the element's height from below. In a parent
+// that scrolls down, a percentage is of what the parent shows, as
+// MinWidth's.
 func MinHeight[V LengthValue](v V) Attr {
 	if x, ok := lenOf(&minHeightOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
 		return x
@@ -822,7 +827,9 @@ var minHeightOp = sa.Op{Name: "MinHeight", Unit: sa.UMinHeight, WordSize: uint8(
 
 var minHeightEval = sa.Op{Name: "MinHeight", Kind: sa.KindReactive, Bind: sa.BindEval, Unit: sa.UMinHeight, Off: sa.OffMinHeight, Eval: evalLen}
 
-// MaxWidth bounds the element's width from above.
+// MaxWidth bounds the element's width from above. In a parent
+// that scrolls sideways, a percentage is of what the parent shows, as
+// MinWidth's.
 func MaxWidth[V LengthValue](v V) Attr {
 	if x, ok := lenOf(&maxWidthOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
 		return x
@@ -840,7 +847,9 @@ var maxWidthOp = sa.Op{Name: "MaxWidth", Unit: sa.UMaxWidth, WordSize: uint8(uns
 
 var maxWidthEval = sa.Op{Name: "MaxWidth", Kind: sa.KindReactive, Bind: sa.BindEval, Unit: sa.UMaxWidth, Off: sa.OffMaxWidth, Eval: evalLen}
 
-// MaxHeight bounds the element's height from above.
+// MaxHeight bounds the element's height from above. In a parent
+// that scrolls down, a percentage is of what the parent shows, as
+// MinHeight's.
 func MaxHeight[V LengthValue](v V) Attr {
 	if x, ok := lenOf(&maxHeightOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
 		return x
