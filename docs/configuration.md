@@ -63,6 +63,7 @@ the fields of [the frontend](#development-and-the-frontend).
 | `frontendDist` | | the directory of the built frontend, which `mygo build` embeds into the app; `mygo dev` serves it from disk when there is no `devUrl` |
 | `bindings` | `frontend/src/mygo.ts` when `frontend/package.json` depends on `mygo-runtime`, else `src/mygo.ts` when package.json at the root does, else `mygo.ts` when the configuration has a frontend (`devUrl`, `devCommand`, `buildCommand` or `frontendDist`); none for an app without one, such as one of [native UI](ui/README.md) | where `mygo generate` writes the TypeScript client |
 | `out` | `dist` | where `mygo build` writes the builds, one directory per platform |
+| `webBasePath` | relative URLs | the directory serving the browser app, as `/` or `/app/`, for [path routing](ui/navigation.md#browser-history) with `mygo dev -web` and `mygo build -platform web` |
 
 See [the frontend](frontend.md#how-pages-load) for how they fit together.
 New projects set `out` to `build`, apart from Vite's `dist`.
@@ -124,7 +125,7 @@ Signed [auto-updates](updates.md). `publicKey` and one of `github` and
 | `entitlements` | | a property list of entitlements to sign the app with |
 | `provisioningProfile` | | a profile embedded as `Contents/embedded.provisionprofile` before signing; must match the app's identifier, entitlements and signing identity; cannot be used with ad-hoc signing. See [provisioning profiles](distribution.md#provisioning-profiles) |
 | `helperEntitlements` | | property lists of entitlements for code among the resources, by its path there, e.g. `{ "bin/server": "server.entitlements.plist" }`; other code keeps the entitlements it is signed with. See [helper executables](distribution.md#helper-executables) |
-| `extensions` | | prebuilt app extensions, as a share extension, each `path`, its `.appex`, signed with its own entitlements: copied into `Contents/PlugIns/` and signed with the app's identity, keeping those entitlements; `mygo dev` leaves them out. See [app extensions](distribution.md#app-extensions) |
+| `extensions` | | prebuilt app extensions and system extensions, as a share extension or a Network Extension's content filter, each `path`, its `.appex` or `.systemextension`, signed with its own entitlements: copied into `Contents/PlugIns/` (an `.appex`) or `Contents/Library/SystemExtensions/` (a `.systemextension`) and signed with the app's identity, keeping those entitlements and its profile; `mygo dev` leaves them out. See [app extensions](distribution.md#app-extensions) and [system extensions](distribution.md#system-extensions) |
 | `infoPlist` | | keys added to the app's `Info.plist`, replacing MyGo's, e.g. `NSCameraUsageDescription` |
 | `dmgTitle` | `name` | the volume name of the disk image |
 | `formats` | `["dmg"]` | what `mygo build` packages the app in: `dmg`, a disk image, and `pkg`, an installer package (see [the installer package](distribution.md#the-installer-package)) |
@@ -137,6 +138,7 @@ See [macOS](distribution.md#macos).
 
 | Field | Default | |
 |---|---|---|
+| `icon` | | an `.ico` for the executable, the installer and the uninstaller, in place of the one rendered from `icon`, e.g. with small sizes drawn separately. Its name with `-dev`, as `app-dev.ico`, beside it is the development app's, when it exists. See [the icon](distribution.md#name-icon-and-version) |
 | `displayName` | `name` | the name Windows shows the app by: its Start menu and desktop shortcuts, its entry in Settings > Apps, the installer's title and messages, and the product name in the executable's file properties. The executable, its install folder and the files named after `name` or `slug` keep their names, e.g. `天气助手` for an app named `weather`, whose executable stays `weather.exe` |
 | `installDirName` | `name` | the name of the folder the installer installs the app in, `%LOCALAPPDATA%\Programs\<installDirName>`, e.g. an ASCII `ZhiLian` for an app named `智链`; the executable, the shortcuts, the entry in Settings > Apps and everything else users see keep the name. No path separators, `:*?"<>\|`, or `.` and `..`. Changing it moves new installs only. See [the installer](distribution.md#the-installer) |
 | `certificate` | | a code signing certificate (`.pfx`) for the executable, the unsigned executables and libraries among the resources, and the installer; its password comes from `MYGO_WINDOWS_CERTIFICATE_PASSWORD` |
@@ -157,7 +159,7 @@ See [Windows](distribution.md#windows).
 | `depends` | | packages the app needs besides GTK and WebKitGTK, by package format (`deb`, `rpm` and `arch`), or as a list of Debian packages mapped to the Arch Linux and RPM packages MyGo knows |
 | `webview` | `true` | `false` for an app that shows no web page, as one of native UI: the Debian and RPM packages and the PKGBUILD depend on GTK alone, and install.sh and `mygo doctor` do not ask for WebKitGTK |
 | `command` | none | a command that runs the app, or a list of names, as `["my-app", "ma"]`, which adds a short one: `/usr/bin/<command>` from the Debian and RPM packages and the PKGBUILD, `~/.local/bin/<command>` from install.sh, for each |
-| `formats` | `["deb", "rpm", "pkgbuild"]` | the packages `mygo build` writes, of `deb`, `rpm` and `pkgbuild`; the archive with install.sh is always written, as install.sh updates the app from it and the PKGBUILD packages it, so `[]` writes it alone |
+| `formats` | `["deb", "rpm", "pkgbuild"]` | the packages `mygo build` writes, of `deb`, `rpm`, `pkgbuild` and `appimage` (the [AppImage](distribution.md#appimage), whose runtime `mygo build` downloads); the archive with install.sh is always written, as install.sh updates the app from it and the PKGBUILD packages it, so `[]` writes it alone |
 
 See [Linux](distribution.md#linux).
 

@@ -1,4 +1,4 @@
-//go:build linux && !android && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64 || loong64)
 
 package linux
 
@@ -61,12 +61,18 @@ func initSystemCallbacks() {
 	// colors of the app's appearance back, or no longer (themecolors.go).
 	connect(settings, "notify::gtk-theme-name", cbThemeChanged, themeNameChanged)
 	connect(settings, "notify::gtk-font-name", cbThemeChanged, 0) // Theme.UIFont
+	// Theme.FontRendering, from GTK 4.16, which has these settings.
+	if gtkMinor >= 16 {
+		connect(settings, "notify::gtk-font-rendering", cbThemeChanged, 0)
+		connect(settings, "notify::gtk-hint-font-metrics", cbThemeChanged, 0)
+	}
 	// The button layout GTK 3 had where GTK 4 has close alone, before
 	// any window or listener of the layout.
 	followButtonLayout(settings)
 	connect(settings, "notify::gtk-decoration-layout", cbDecorationLayout, 0)
 	connect(settings, "notify::gtk-application-prefer-dark-theme", cbThemeChanged, 0)
 	connect(settings, "notify::gtk-enable-animations", cbThemeChanged, 0) // Theme.Preferences
+	connect(settings, "notify::gtk-overlay-scrolling", cbThemeChanged, 0) // Theme.Preferences
 	watchPortalSettings()
 	if d := gdkDisplayGetDefault(); d != 0 {
 		connect(gdkDisplayGetMonitors(d), "items-changed", cbMonitorsChanged, 0)
@@ -101,6 +107,24 @@ func pixbufFromPNG(png []byte) (ptr, error) {
 	return gObjectRef(pix), nil
 }
 
+// iconPixbuf returns a new pixbuf scaled down to at most box pixels on
+// either side, keeping its aspect, or 0 if the image cannot be read.
+func iconPixbuf(png []byte, box int) (pix ptr, w, h int32) {
+	pix, err := pixbufFromPNG(png)
+	if err != nil {
+		return 0, 0, 0
+	}
+	w, h = gdkPixbufGetWidth(pix), gdkPixbufGetHeight(pix)
+	if max(w, h) <= int32(box) {
+		return pix, w, h
+	}
+	fw, fh := platform.FitIcon(int(w), int(h), box)
+	const interpHyper = 3 // GDK_INTERP_HYPER, the finest when shrinking
+	scaled := gdkPixbufScaleSimple(pix, int32(fw), int32(fh), interpHyper)
+	gObjectUnref(pix)
+	return scaled, int32(fw), int32(fh)
+}
+
 func pngFromPixbuf(pix ptr) []byte {
 	var buf ptr
 	var size uintptr
@@ -126,6 +150,9 @@ func launch(uri string) error {
 	defer gObjectUnref(ctx)
 	var gerr ptr
 	if !gAppInfoLaunchDefaultForURI(cs(uri), ctx, &gerr) {
+		if gerr == 0 {
+			return fmt.Errorf("mygo: cannot open %q", uri)
+		}
 		return gErr(gerr)
 	}
 	return nil
@@ -140,20 +167,95 @@ func fileURI(path string) string {
 func (shell) OpenExternal(url string) error { return launch(url) }
 func (shell) OpenPath(path string) error    { return launch(fileURI(path)) }
 
-func (s shell) ShowItemInFolder(path string) {
-	uri := fileURI(path)
-	str := gVariantTypeNew(cs("s"))
-	uris := gVariantNewArray(str, unsafe.Pointer(&[]ptr{gVariantNewString(cs(uri))}[0]), 1)
-	gVariantTypeFree(str) // the array has its own
+// FileManager selects items through org.freedesktop.FileManager1.
+type FileManager struct{}
+
+// Bound on the first RevealItem, on the main thread. Trays also use
+// gDBusConnectionCall.
+var (
+	gDBusConnectionCallFinish func(conn, res ptr, err *ptr) ptr
+	gDBusErrorGetRemoteError  func(err ptr) ptr
+)
+
+func (s FileManager) ShowItemInFolder(path string) {
+	s.RevealItem(path, nil)
+}
+
+func (FileManager) RevealItem(path string, done func(error)) {
+	s := shell{}
+	const manager = "org.freedesktop.FileManager1"
+	const object = "/org/freedesktop/FileManager1"
+	conn, err := bus()
+	if err != nil {
+		err = openParent(path, err, s.OpenPath)
+		if done != nil {
+			done(err)
+		}
+		return
+	}
 	ctx, id := folderStartup()
-	defer gObjectUnref(ctx)
+	uris := arrayOf("s", []ptr{gVariantNewString(cs(fileURI(path)))})
 	params := tuple(uris, gVariantNewString(cs(id)))
-	if _, err := dbusCall("org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1", "ShowItems", params, ""); err != nil {
+	failed := func() {
 		if id != "" {
 			gAppLaunchContextLaunchFailed(ctx, cs(id))
 		}
-		_ = s.OpenPath(filepath.Dir(path))
 	}
+	// ShowItemInFolder waits for the reply and opens the folder on any
+	// failure, including when the file manager refused the request.
+	if done == nil {
+		defer gObjectUnref(ctx)
+		if reply, err := dbusCallOn(conn, manager, object, manager, "ShowItems", params, ""); err != nil {
+			failed()
+			_ = s.OpenPath(filepath.Dir(path))
+		} else {
+			gVariantUnref(reply)
+		}
+		return
+	}
+	if gDBusConnectionCallFinish == nil {
+		mustBind(libGIO, &gDBusConnectionCall, "g_dbus_connection_call")
+		mustBind(libGIO, &gDBusConnectionCallFinish, "g_dbus_connection_call_finish")
+		mustBind(libGIO, &gDBusErrorGetRemoteError, "g_dbus_error_get_remote_error")
+	}
+	request := pending.add(func(conn, res ptr) {
+		defer gObjectUnref(ctx)
+		var gerr ptr
+		if reply := gDBusConnectionCallFinish(conn, res, &gerr); reply != 0 {
+			gVariantUnref(reply)
+			done(nil)
+			return
+		}
+		failed()
+		if gerr == 0 {
+			done(fmt.Errorf("mygo: cannot reveal %q", path))
+			return
+		}
+		name := takeStr(gDBusErrorGetRemoteError(gerr))
+		done(showItemsError(path, name, gErr(gerr), s.OpenPath))
+	})
+	// The default timeout (-1): a file manager started by D-Bus activation
+	// can take seconds to answer, and the main thread does not wait on it.
+	gDBusConnectionCall(conn, cs(manager), cs(object), cs(manager), cs("ShowItems"), params, 0, 0, -1, 0, cbAsyncReady, request)
+}
+
+// A desktop without FileManager1 can still open a folder. Do not hide
+// other errors, such as access denied, behind a successful launch.
+func showItemsError(path, name string, err error, open func(string) error) error {
+	switch name {
+	case "org.freedesktop.DBus.Error.ServiceUnknown", "org.freedesktop.DBus.Error.NameHasNoOwner",
+		"org.freedesktop.DBus.Error.UnknownObject", "org.freedesktop.DBus.Error.UnknownInterface",
+		"org.freedesktop.DBus.Error.UnknownMethod", "org.freedesktop.DBus.Error.NotSupported":
+		return openParent(path, err, open)
+	}
+	return err
+}
+
+func openParent(path string, cause error, open func(string) error) error {
+	if err := open(filepath.Dir(path)); err != nil {
+		return fmt.Errorf("mygo: ShowItems: %w, opening parent folder: %w", cause, err)
+	}
+	return nil
 }
 
 // folderStartup returns a launch context of the display and the startup ID
@@ -282,14 +384,32 @@ func (screen) CursorPoint() platform.Point {
 
 type theme struct{ b *Backend }
 
-// FontRendering returns GTK's gtk-xft settings, which the desktop's
-// settings daemon gives (XSETTINGS) or GDK's defaults, as GTK makes them
-// the screen's font options: no hinting where hinting is off, and subpixel
-// antialiasing where the screen's subpixels have an order.
+// gtkFontRenderingAutomatic is GTK_FONT_RENDERING_AUTOMATIC.
+const gtkFontRenderingAutomatic = 0
+
+// FontRendering returns the font options GTK gives its labels
+// (gtk_widget's update_pango_context). From GTK 4.16, where
+// gtk-font-rendering is automatic (its default), they are grayscale
+// antialiasing, slight hinting and unhinted metrics, whatever the desktop
+// says; where it is manual, and in GTK 4.14, they are the gtk-xft settings,
+// which the desktop's settings daemon gives (XSETTINGS) or GDK's defaults
+// (no hinting where hinting is off, and subpixel antialiasing where the
+// screen's subpixels have an order), with metrics hinted as
+// gtk-hint-font-metrics says, which GTK 4.14 does at scale 1 anyway.
 func (theme) FontRendering() platform.FontRendering {
 	settings := gtkSettingsGetDefault()
 	if settings == 0 {
 		return platform.FontRendering{}
+	}
+	hintMetrics := true
+	if gtkMinor >= 16 {
+		var mode, hint int32
+		gObjectGetPtr(settings, cs("gtk-font-rendering"), unsafe.Pointer(&mode), 0)
+		if mode == gtkFontRenderingAutomatic {
+			return platform.FontRendering{Antialias: "gray", Hinting: "slight"}
+		}
+		gObjectGetPtr(settings, cs("gtk-hint-font-metrics"), unsafe.Pointer(&hint), 0)
+		hintMetrics = hint != 0
 	}
 	var antialias, hinting int32
 	var style, rgba ptr
@@ -297,7 +417,7 @@ func (theme) FontRendering() platform.FontRendering {
 	gObjectGetPtr(settings, cs("gtk-xft-hinting"), unsafe.Pointer(&hinting), 0)
 	gObjectGetPtr(settings, cs("gtk-xft-hintstyle"), unsafe.Pointer(&style), 0)
 	gObjectGetPtr(settings, cs("gtk-xft-rgba"), unsafe.Pointer(&rgba), 0)
-	var r platform.FontRendering
+	r := platform.FontRendering{HintMetrics: hintMetrics}
 	switch hintStyle := takeStr(style); {
 	case hinting == 0:
 		r.Hinting = "none"
@@ -385,6 +505,9 @@ func (t theme) Preferences() platform.Preferences {
 	animations := int32(1)
 	gObjectGetPtr(settings, cs("gtk-enable-animations"), unsafe.Pointer(&animations), 0)
 	p.ReduceMotion = animations == 0
+	overlay := int32(1)
+	gObjectGetPtr(settings, cs("gtk-overlay-scrolling"), unsafe.Pointer(&overlay), 0)
+	p.AlwaysShowScrollbars = overlay == 0
 	var name ptr
 	gObjectGetPtr(settings, cs("gtk-theme-name"), unsafe.Pointer(&name), 0)
 	p.HighContrast = strings.Contains(strings.ToLower(takeStr(name)), "highcontrast")
@@ -395,6 +518,7 @@ func (t theme) Preferences() platform.Preferences {
 	defer gVariantUnref(all)
 	// KDE's Instant animation speed reaches the portal, not GTK.
 	p.ReduceMotion = p.ReduceMotion || portalReducesMotion(all)
+	p.AlwaysShowScrollbars = p.AlwaysShowScrollbars || portalAlwaysShowsScrollbars(all)
 	// The accent: red, green and blue between 0 and 1, others for none.
 	if v := portalSetting(all, appearanceSettings, "accent-color", "(ddd)"); v != 0 {
 		var rgb [3]float64
@@ -435,6 +559,16 @@ func portalReducesMotion(all ptr) bool {
 		}
 	}
 	if v := portalSetting(all, gnomeInterfaceSettings, "enable-animations", "b"); v != 0 {
+		defer gVariantUnref(v)
+		return !gVariantGetBoolean(v)
+	}
+	return false
+}
+
+// portalAlwaysShowsScrollbars tells whether GNOME's interface settings in
+// the portal turn overlay scrolling off.
+func portalAlwaysShowsScrollbars(all ptr) bool {
+	if v := portalSetting(all, gnomeInterfaceSettings, "overlay-scrolling", "b"); v != 0 {
 		defer gVariantUnref(v)
 		return !gVariantGetBoolean(v)
 	}
@@ -643,6 +777,18 @@ func setColorScheme(settings ptr, scheme int32) bool {
 
 var webkitGetMinorVersion func() uint32
 
+// webKitMinorVersion gives the minor version of the WebKitGTK loaded, and
+// whether it is known.
+func webKitMinorVersion() (uint32, bool) {
+	if !webKitLoaded.Load() {
+		return 0, false
+	}
+	if webkitGetMinorVersion == nil && !bind(libWebKit, &webkitGetMinorVersion, "webkit_get_minor_version") {
+		return 0, false
+	}
+	return webkitGetMinorVersion(), true
+}
+
 // webKitReadsPreferDark reports whether the WebKitGTK loaded takes pages'
 // prefers-color-scheme from gtk-application-prefer-dark-theme alone, not
 // from GTK 4.20's color scheme, as before 2.54.
@@ -650,10 +796,8 @@ func webKitReadsPreferDark() bool {
 	if !webKitLoaded.Load() {
 		return false
 	}
-	if webkitGetMinorVersion == nil && !bind(libWebKit, &webkitGetMinorVersion, "webkit_get_minor_version") {
-		return true
-	}
-	return webkitGetMinorVersion() < 54
+	minor, ok := webKitMinorVersion()
+	return !ok || minor < 54
 }
 
 // colorSchemeToWebKit gives a WebKitGTK loaded after the app set its

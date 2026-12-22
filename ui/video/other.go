@@ -1,7 +1,7 @@
-//go:build !(linux && !android && (amd64 || arm64)) && !darwin && !(windows && (amd64 || arm64)) && !js
+//go:build !(linux && !android && (amd64 || arm64 || loong64)) && !darwin && !(windows && (amd64 || arm64)) && !js
 
 package video
 
-import "github.com/egoist/mygo/internal/media"
+import "github.com/egoist/mygo/ui"
 
-func newEngine(source) (media.Engine, error) { return nil, ErrUnsupported }
+func newEngine(source) (ui.VideoEngine, error) { return nil, ErrUnsupported }

@@ -1,4 +1,4 @@
-//go:build linux && !android && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64 || loong64)
 
 package vulkan
 
@@ -80,6 +80,7 @@ func TestLayouts(t *testing.T) {
 		{"memoryDedicatedAllocateInfo", unsafe.Sizeof(memoryDedicatedAllocateInfo{}), 32},
 		{"memoryGetFdInfo", unsafe.Sizeof(memoryGetFdInfo{}), 32},
 		{"importMemoryFdInfo", unsafe.Sizeof(importMemoryFdInfo{}), 24},
+		{"memoryFdProperties", unsafe.Sizeof(memoryFdProperties{}), 24},
 		{"imageDrmFormatModifierListCreateInfo", unsafe.Sizeof(imageDrmFormatModifierListCreateInfo{}), 32},
 		{"imageDrmFormatModifierExplicitCreateInfo", unsafe.Sizeof(imageDrmFormatModifierExplicitCreateInfo{}), 40},
 		{"subresourceLayout", unsafe.Sizeof(subresourceLayout{}), 40},

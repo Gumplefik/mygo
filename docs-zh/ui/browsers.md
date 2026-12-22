@@ -62,11 +62,11 @@ cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" .
 
 网页窗口、应用菜单和 Dock 菜单、托盘、通知、全局快捷键、文件对话框，以及文件之外数据的拖放，在浏览器中都没有可对应的实现，并会如实报告。辅助技术还看不到内容。OpenType 特性中，画布只应用 `kern`。用 `ui.RegisterFont` 添加的字体需要给出字体族名称，等浏览器加载完成后才能绘制。剪贴板文本在粘贴时来自系统；视图自己的“粘贴”命令粘贴的则是应用上次复制的内容。
 
-窗口挂载的第一个 [`ui.Router`](navigation.md) 会跟随浏览器标签页的历史，记录在 URL 片段中（`#/...`）。
+窗口挂载的第一个 [`ui.Router`](navigation.md#浏览器历史记录) 会跟随标签页的历史记录，默认使用 URL 片段（`#/...`），设为 `ui.HistoryPath` 后使用路径和查询参数。
 
 ## 体积
 
-浏览器构建不显示网页，因此会排除 `mygo` 包中为网页准备的代码：IPC、自定义协议及其 HTTP 实现、TypeScript 生成器、更新器，以及这些功能引入的 JSON 和加密代码。相关 API 仍然保留，但不执行操作：`Bind` 不绑定任何内容，事件不发送给任何页面，`Updater.Check` 返回 `ErrUpdatesDisabled`。只有使用 `net/http` 类型的 `Protocol.Handle`、`HandleFunc` 和 `FileServer` 不提供，因此调用这些 API 的代码需限于桌面构建（`//go:build !js`）。`mygo build` 为生产构建设置的 `mygo_noinspector` 标签还会排除原生 UI 的检查器。为浏览器构建不会给桌面二进制文件增加任何内容：浏览器后端只编入 `js/wasm` 构建。
+浏览器构建不显示网页，因此会排除 `mygo` 包中为网页准备的代码：IPC、自定义协议及其 HTTP 实现、TypeScript 生成器、更新器，以及这些功能引入的 JSON 和加密代码。相关 API 仍然保留，但不执行操作：`Bind` 不绑定任何内容，事件不发送给任何页面，`Updater.Check` 返回 `ErrUpdatesDisabled`。`protocol` 包的处理器不为任何页面提供服务。`mygo build` 为生产构建设置的 `mygo_noinspector` 标签还会排除原生 UI 的检查器。为浏览器构建不会给桌面二进制文件增加任何内容：浏览器后端只编入 `js/wasm` 构建。
 
 ## 内部实现
 

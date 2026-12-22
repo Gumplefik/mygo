@@ -266,6 +266,29 @@ signals (`c.Theme()`, `c.Preferences()`, `c.Zoom()`, `c.Modifiers()`,
 `c.Direction()`) are reported the same; `ui.Untrack(c.Theme)` reads one
 once on purpose.
 
+`Get` subscribes only what is running to subscribe: a binding, memo or
+effect, or a `Watch`'s compute. Anywhere else (a handler, a `Watch`'s
+apply, a goroutine's `Post`, a test) it reads the value now and is
+reported nowhere. So an accessor of the app's model reads with `Get`
+once, for every caller, rather than in a pair of a following and a
+peeking twin:
+
+```go
+// statusOf is machine name's status: followed where a memo or binding
+// calls it, read once in a handler, a Watch's apply or a test.
+func (a *App) statusOf(name string) string { return a.machines.Get()[name].Status }
+
+label := ui.NewMemo(func() string { return name + ": " + a.statusOf(name) }) // follows
+ui.Button("Check").OnClick(func() { check(name, a.statusOf(name)) })         // reads now
+```
+
+Called in a component's body, it reads once and is reported, which is
+what the report is for: bind it instead (`ui.Text(func() string { return
+a.statusOf(name) })`), or say the read is once with `Peek` or
+`ui.Untrack` at that place. MyGo does not export whether something is
+being tracked: an accessor that peeked when nothing tracks would read
+once in a body without the report.
+
 ## Structure that changes
 
 A plain `if` or `for` in a view runs once. Structure that changes as
@@ -396,6 +419,38 @@ node that looks like the last, once or back and forth among a few, is a
 remake for a new key; only a key that goes to a new pointer printing as
 the last three times in a row, as a memo's copy does on each update, is
 reported as one that prints the same.
+
+### Moving an element
+
+`ReparentTo` moves an element, with what is inside it, to the end of
+another parent, and `ReparentBefore` before one of that parent's
+children. Nothing is made again: a text input keeps what was typed and
+its selection, a scroll view its offset, a focused control the focus,
+unless it moves into what is disabled or hidden.
+The next frame lays it out and paints it where it now is:
+
+```go
+var left, right, logs ui.Element
+ui.Row().Children(func() {
+	left = ui.Column().Children(func() {
+		logs = logPanel() // a filter field and a scrolled list
+	})
+	right = ui.Column()
+})
+
+ui.Button("Move to the right").OnClick(func() { logs.ReparentTo(right) })
+```
+
+Both report whether the element moved. A move stays in one window and
+one layer, and within the part of the view that comes and goes as one:
+an element can move inside a `For` row or a branch of a reactive `Show`
+or `Dynamic`, but not out of it nor into another, as that part would
+take it along when it goes. Make what moves outside them, and move it
+between parents made outside them too. Containers that place their own
+children, as a [Table](table.md), a [Form](form.md) or a
+[List](list.md), keep them; such a container moves as a whole. A
+[Toolbar](toolbar.md) takes controls in, before its overflow button,
+and gives its look to what comes in and takes it off what leaves.
 
 ## Events and handlers
 

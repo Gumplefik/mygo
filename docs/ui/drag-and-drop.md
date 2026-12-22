@@ -69,6 +69,21 @@ ui.Column().
   	}).
   	OnDrop(func(c *Clip, _ ui.Point) { insert(c, insertAt.Peek()) })
   ```
+- **Start distance.** A drag starts once the pointer moves 4 DIPs, as
+  Windows' system drag threshold (`SM_CXDRAG`) and AppKit.
+  `Element.DragStartDistance(dips)` sets another for a source, so that a
+  click moving a little on a row that is both clicked and dragged stays a
+  click (GTK drags after 8 DIPs, Qt after 10).
+- **The copy's look.** The copy following the pointer paints at 0.75
+  opacity. `Element.DragLook(attrs...)` styles the copy alone, the
+  attributes merged over the element's own; one with an `s.Opacity` paints
+  at that opacity instead. Attributes that change its size or layout, or
+  that its children inherit, change nothing:
+
+  ```go
+  row.DragLook(s.Opacity(1), s.Background(s.Palette.Surface), s.Radius(6),
+  	s.Shadow(s.BoxShadow{Y: 4, Blur: 12, Color: s.RGBA(0, 0, 0, 0.25)}))
+  ```
 - **Canceling.** Escape cancels a drag in progress.
 - **Missed drops.** `Element.OnDragMissed(func(at ui.Point))` runs when a
   `Drag` value is released over no accepting target, with the release
@@ -95,6 +110,17 @@ ui.List(tasks, Task.Key, taskRow).
 	Reorder(func(rows []int, to int) {
 		tasks.Set(ui.MoveItems(tasks.Peek(), rows, to))
 	})
+```
+
+A row's element (`ListRow.Element`) takes `DragStartDistance` and
+`DragLook` as any source does:
+
+```go
+func taskRow(t Task, r ui.ListRow) {
+	ui.Text(t.Name)
+	r.Element().DragStartDistance(6).
+		DragLook(s.Opacity(1), s.Background(s.Palette.Surface), s.Shadow(s.BoxShadow{Y: 2, Blur: 8, Color: s.RGBA(0, 0, 0, 0.2)}))
+}
 ```
 
 ## Moving an element with the pointer
@@ -188,17 +214,31 @@ paths; it does not create promised files or stream file contents.
 `Drag(value)` alone stays within its window. Combining `Drag(value)` with
 `DragData` or `DragDataFrom` also offers the Go value to `OnDrop[T]` and
 `OnDragOver[T]` targets in other windows of the same process (with copy
-semantics). A temporary random session token identifies the value; native
-representations hold no Go pointer, and the token stops resolving when the
-source ends. Other processes use the serialized representations.
+semantics by default). A temporary random session token identifies the value;
+native representations hold no Go pointer, and the token stops resolving when
+the source ends. Other processes use the serialized representations.
 
 ### Copy, move, completion and cancellation
 
 Sources and destinations default to copy. To allow moves, pass
-`Operations: transfer.Copy | transfer.Move` on both ends. The modifier key
-wins when both ends allow it; otherwise copy is preferred, then move. An
-incompatible offer is rejected. Option requests copy on macOS and Ctrl
-elsewhere; Cmd requests move on macOS and Shift elsewhere.
+`Operations: transfer.Copy | transfer.Move` on both ends. To allow different
+operations inside this application than to other applications—for example
+copying files dragged to Finder or a browser while moving them within a file
+tree—set `DragOptions.LocalOperations` (zero falls back to `Operations`). On
+macOS, AppKit negotiates `LocalOperations` within the app and `Operations`
+outside it; on Windows and Linux, the OS drag source exposes only `Operations`
+so external apps never move source files, while in-process targets still
+negotiate `LocalOperations` and `Done` receives the chosen local operation
+(the OS cursor on Windows and Linux reflects `Operations`).
+
+To choose the operation a typed `OnDrop[T]` target accepts—or refuse invalid
+targets dynamically during hover without falling through to ancestor targets,
+`OnDataDrop`, or `OnFileDrop`—add `Element.OnDropOperation[T]`. `Context.Modifiers()`
+stays updated while native drags hover and drop over the window.
+
+The modifier key wins when both ends allow it; otherwise copy is preferred,
+then move. An incompatible offer is rejected. Option requests copy on macOS
+and Ctrl elsewhere; Cmd requests move on macOS and Shift elsewhere.
 
 ```go
 row.DragData(data, transfer.DragOptions{

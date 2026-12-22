@@ -211,12 +211,16 @@ func TestReconcileEdgeCases(t *testing.T) {
 			t.Fatalf("descending customIntKey append failed: %v", desc)
 		}
 
-		// Truncate clears tail pointers so GC does not retain them.
-		backing := desc[:cap(desc)]
+		// Truncate leaves the slice it was given whole, and keeps no
+		// pointer to the entries that went.
+		was := desc
 		Reconcile(&desc, []*storeTodo{{ID: 10, Title: "A"}},
 			func(x *storeTodo) customIntKey { return customIntKey(x.ID) })
-		if len(desc) != 1 || desc[0] != p1 || backing[1] != nil || backing[2] != nil {
-			t.Fatalf("truncate did not clear tail pointers: len=%d backing=%v", len(desc), backing[:3])
+		if len(desc) != 1 || desc[0] != p1 || cap(desc) > 1 && desc[:2][1] != nil {
+			t.Fatalf("truncated to %v, cap %d", desc, cap(desc))
+		}
+		if was[1] != p2 || was[2] == nil {
+			t.Fatalf("truncate wrote the slice it was given: %v", was)
 		}
 
 		// Custom string keys.
@@ -272,15 +276,66 @@ func TestReconcileEdgeCases(t *testing.T) {
 			t.Fatalf("spare-cap overlapping append got %v, want %v", old3, want3)
 		}
 
-		// ReconcileByIndex truncate clears dropped pointers.
+		// ReconcileByIndex truncate leaves the slice it was given whole.
 		pa, pb := &storeTodo{ID: 1, Title: "a"}, &storeTodo{ID: 2, Title: "b"}
 		ptrs := []*storeTodo{pa, pb}
-		full := ptrs[:cap(ptrs)]
+		full := ptrs
 		ReconcileByIndex(&ptrs, []*storeTodo{{ID: 1, Title: "A"}})
-		if len(ptrs) != 1 || ptrs[0] != pa || pa.Title != "A" || full[1] != nil {
+		if len(ptrs) != 1 || ptrs[0] != pa || pa.Title != "A" || full[1] != pb {
 			t.Fatalf("ReconcileByIndex truncate failed: len=%d full=%v", len(ptrs), full)
 		}
 	})
+}
+
+// A list that the caller still holds, as all the rows a filter shows some
+// of, keeps its rows as the reconciled one gets shorter or longer.
+func TestReconcileLeavesCallersRows(t *testing.T) {
+	id := func(x *storeTodo) int { return x.ID }
+	reconciles := map[string]func(dst *[]*storeTodo, src []*storeTodo){
+		"Reconcile":        func(dst *[]*storeTodo, src []*storeTodo) { Reconcile(dst, src, id) },
+		"ReconcileByIndex": ReconcileByIndex[*storeTodo],
+	}
+	for name, reconcile := range reconciles {
+		t.Run(name, func(t *testing.T) {
+			all := []*storeTodo{{ID: 1, Title: "a"}, {ID: 2, Title: "b"}, {ID: 3, Title: "c"}}
+			want := slices.Clone(all)
+
+			list := all
+			reconcile(&list, all[:1]) // a filter matching the first row
+			if !slices.Equal(list, want[:1]) || !slices.Equal(all, want) {
+				t.Errorf("shorter: list %v, the caller's rows %v, want %v", list, all, want)
+			}
+
+			all = slices.Clone(want)
+			list = all[:2]
+			added := &storeTodo{ID: 9, Title: "new"}
+			reconcile(&list, []*storeTodo{want[0], want[1], added})
+			if !slices.Equal(list, []*storeTodo{want[0], want[1], added}) || !slices.Equal(all, want) {
+				t.Errorf("longer: list %v, the caller's rows %v, want %v", list, all, want)
+			}
+		})
+	}
+}
+
+// Values that change in a list of the same keys go in a slice of its own,
+// so that the list as it was read before still tells what changed.
+func TestReconcileLeavesValuesRead(t *testing.T) {
+	type deep struct {
+		ID   int
+		Tags []string
+	}
+	flat := []reconcileFlat{{ID: 1, Label: "a"}, {ID: 2, Label: "b"}}
+	list := flat
+	Reconcile(&list, []reconcileFlat{{ID: 1, Label: "a"}, {ID: 2, Label: "B"}}, func(r reconcileFlat) int { return r.ID })
+	if list[1].Label != "B" || flat[1].Label != "b" {
+		t.Errorf("flat: list %v, read before %v", list, flat)
+	}
+	tagged := []deep{{1, []string{"a"}}, {2, []string{"b"}}}
+	got := tagged
+	Reconcile(&got, []deep{{1, []string{"a"}}, {2, []string{"B"}}}, func(d deep) int { return d.ID })
+	if got[1].Tags[0] != "B" || tagged[1].Tags[0] != "b" {
+		t.Errorf("deep: list %v, read before %v", got, tagged)
+	}
 }
 
 func TestReconcileAllocations(t *testing.T) {
@@ -296,21 +351,27 @@ func TestReconcileAllocations(t *testing.T) {
 	// Warm up cached type info.
 	Reconcile(&flatOld, flatSrc, flatKey)
 	if allocs := testing.AllocsPerRun(50, func() {
-		flatSrc[n/2].Done = !flatSrc[n/2].Done
 		Reconcile(&flatOld, flatSrc, flatKey)
 	}); allocs != 0 {
-		t.Errorf("flat same-order Reconcile allocated %v times, want 0", allocs)
+		t.Errorf("unchanged flat Reconcile allocated %v times, want 0", allocs)
+	}
+	// A changed value allocates the new slice alone, no map.
+	if allocs := testing.AllocsPerRun(50, func() {
+		flatSrc[n/2].Done = !flatSrc[n/2].Done
+		Reconcile(&flatOld, flatSrc, flatKey)
+	}); allocs > 1 {
+		t.Errorf("flat same-order Reconcile allocated %v times, want 1", allocs)
 	}
 
-	// Non-monotonic flat keys in same order also allocate nothing.
+	// So do non-monotonic flat keys in the same order.
 	permOld := slices.Clone(flatOld)
 	permOld[0], permOld[5] = permOld[5], permOld[0]
 	permSrc := slices.Clone(permOld)
 	if allocs := testing.AllocsPerRun(50, func() {
 		permSrc[3].Done = !permSrc[3].Done
 		Reconcile(&permOld, permSrc, flatKey)
-	}); allocs != 0 {
-		t.Errorf("flat non-monotonic same-order Reconcile allocated %v times, want 0", allocs)
+	}); allocs > 1 {
+		t.Errorf("flat non-monotonic same-order Reconcile allocated %v times, want 1", allocs)
 	}
 
 	// Pointer slices with strictly monotonic keys allocate nothing.
@@ -329,7 +390,7 @@ func TestReconcileAllocations(t *testing.T) {
 		t.Errorf("pointer monotonic Reconcile allocated %v times, want 0", allocs)
 	}
 
-	// Append into spare capacity + tail truncate allocate nothing.
+	// An append and a tail truncate allocate the new slice alone, no map.
 	growOld := make([]reconcileFlat, n, n+4)
 	copy(growOld, flatOld)
 	growSrc := make([]reconcileFlat, n+2)
@@ -339,8 +400,8 @@ func TestReconcileAllocations(t *testing.T) {
 	if allocs := testing.AllocsPerRun(50, func() {
 		Reconcile(&growOld, growSrc, flatKey)
 		Reconcile(&growOld, flatOld, flatKey)
-	}); allocs != 0 {
-		t.Errorf("monotonic append/truncate Reconcile allocated %v times, want 0", allocs)
+	}); allocs > 2 {
+		t.Errorf("monotonic append/truncate Reconcile allocated %v times, want 2", allocs)
 	}
 
 	// ReconcileByIndex on flat & pointer slices allocates nothing.
@@ -663,5 +724,101 @@ func BenchmarkReconcileByIndex3000(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; b.Loop(); i++ {
 		ReconcileByIndex(&old, srcs[i%2])
+	}
+}
+
+func TestReconcileFlatSnapshots(t *testing.T) {
+	key := func(r reconcileFlat) int { return r.ID }
+	for _, tc := range []struct {
+		name       string
+		start, end int
+	}{
+		{"unchanged", 1, 4}, {"overlap", 0, 3}, {"grow", 0, 4}, {"shrink", 2, 4}, {"one", 1, 4}, {"reorder", 1, 4}, {"duplicate", 1, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			all := []reconcileFlat{{ID: 0}, {ID: 1}, {ID: 2}, {ID: 3}}
+			old := all[1:]
+			src := all[tc.start:tc.end]
+			switch tc.name {
+			case "one":
+				src = slices.Clone(old)
+				src[1].Label = "changed"
+			case "reorder":
+				src = slices.Clone(old)
+				slices.Reverse(src)
+			case "duplicate":
+				src = slices.Clone(old)
+				src[2].ID = 1
+			case "unchanged":
+				src = slices.Clone(old)
+			}
+			before, input := slices.Clone(all), slices.Clone(src)
+			got := old
+			Reconcile(&got, src, key)
+			if !slices.Equal(got, input) || !slices.Equal(all, before) || !slices.Equal(src, input) {
+				t.Fatal("wrong result or modified input")
+			}
+			if tc.name == "unchanged" {
+				if &got[0] != &old[0] {
+					t.Fatal("replaced unchanged rows")
+				}
+				return
+			}
+			for i := range got {
+				got[i].Label = "edited"
+			}
+			if !slices.Equal(all, before) || !slices.Equal(src, input) {
+				t.Fatal("result aliases a caller's rows")
+			}
+		})
+	}
+}
+
+func TestReconcilePreservesEqualSignedZero(t *testing.T) {
+	type row struct {
+		ID    int
+		Value [1]float64
+	}
+	dst := []row{{ID: 1, Value: [1]float64{math.Copysign(0, -1)}}, {ID: 2}}
+	src := []row{{ID: 2}, {ID: 1}}
+	Reconcile(&dst, src, func(r row) int { return r.ID })
+	if dst[1].ID != 1 || !math.Signbit(dst[1].Value[0]) {
+		t.Fatal("lost sign of matched zero")
+	}
+}
+
+func TestReconcileFlatKeyOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		src  []int
+		want []int
+	}{
+		{"same", []int{1, 2, 3}, []int{1, 1, 2, 2, 3, 3}},
+		{"reverse", []int{3, 2, 1}, []int{1, 3, 1, 2, 3, 3, 2, 1}},
+		{"grow", []int{1, 2, 3, 4}, []int{1, 1, 2, 2, 3, 3}},
+		{"shrink", []int{1, 2}, []int{1, 1, 2, 2}},
+		{"suffix", []int{1, 2, 4}, []int{1, 1, 2, 2, 3, 4, 1, 2, 3, 3, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := []int{1, 2, 3}
+			var calls []int
+			Reconcile(&old, tc.src, func(i int) int { calls = append(calls, i); return i })
+			if !slices.Equal(calls, tc.want) {
+				t.Fatalf("key calls %v, want %v", calls, tc.want)
+			}
+		})
+	}
+}
+
+func TestReconcileReorderedCapacity(t *testing.T) {
+	rows := make([]int, 33)
+	for i := range rows {
+		rows[i] = i
+	}
+	src := slices.Clone(rows)
+	slices.Reverse(src)
+	Reconcile(&rows, src, func(i int) int { return i })
+	if cap(rows) != len(src) {
+		t.Fatalf("capacity %d, want %d", cap(rows), len(src))
 	}
 }

@@ -19,6 +19,12 @@ type Preferences struct {
 	// HighContrast asks for more contrast: the default themes then draw
 	// borders and secondary text stronger, and the focus ring opaque.
 	HighContrast bool
+	// AlwaysShowScrollbars reports that the desktop prefers scroll bars to
+	// stay visible rather than hide until scrolling: macOS's "Show scroll
+	// bars: Always" (or an external mouse under "Automatically based on
+	// mouse or trackpad"), Windows's "Always show scrollbars", and Linux's
+	// gtk-overlay-scrolling or GNOME's overlay-scrolling turned off.
+	AlwaysShowScrollbars bool
 	// Accent is the accent color the user chose, which the default themes
 	// take (Theme.WithAccent); unset where the desktop has none.
 	Accent style.Color
@@ -147,6 +153,9 @@ func (e *engine) setPreferences(pr Preferences) {
 	}
 	if pr != e.prefs {
 		e.prefs = pr
+		if pr.AlwaysShowScrollbars && len(e.barFlashes) > 0 {
+			e.clearBarFlash(0)
+		}
 		e.markAll(dirtyPaint)
 		e.systemTheme()
 	}
@@ -263,6 +272,30 @@ func (p *Painter) Pressed() bool {
 		return false
 	}
 	return p.e.pressed != 0 && p.e.within(p.e.pressed, p.id)
+}
+
+// PressedAt reports whether the element, or something inside it, is pressed,
+// and where the pointer pressed it in DIPs from the element's top-left
+// corner. It remains fixed while the pointer moves. The press reaches
+// materials on ancestors of the element that took it.
+func (p *Painter) PressedAt() (Point, bool) {
+	if !p.reads() || p.e.pressed == 0 || !p.e.within(p.e.pressed, p.id) {
+		return Point{}, false
+	}
+	r := p.e.absRect(p.id)
+	at := p.e.unpose(p.id, p.e.pressAt)
+	return Point{X: at.X - r.X, Y: at.Y - r.Y}, true
+}
+
+// PressedBy reports the kind of pointer pressing the element, or what is
+// inside it: PointerTouch for a finger, PointerPen for a pen, and
+// PointerMouse for a mouse or touchpad. Without a press it reports
+// PointerMouse. An element that reads it paints again as the press changes.
+func (p *Painter) PressedBy() PointerType {
+	if !p.reads() || p.e.pressed == 0 || !p.e.within(p.e.pressed, p.id) {
+		return PointerMouse
+	}
+	return p.e.pressBy
 }
 
 // Disabled reports whether the element being painted, or an element it

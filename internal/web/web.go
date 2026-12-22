@@ -421,9 +421,14 @@ func (c clipboard) WriteText(text string) {
 	c.b.clipData = transfer.TextData(text)
 	c.b.mu.Unlock()
 	if cb := js.Global().Get("navigator").Get("clipboard"); !cb.IsUndefined() {
-		p := cb.Call("writeText", text)
-		p.Call("catch", js.Global().Get("Function").New("")) // without the user acting
+		ignoreRejection(cb.Call("writeText", text)) // without the user acting
 	}
+}
+
+// Function.prototype is itself a no-op function. Unlike new Function(""),
+// it works on pages whose content security policy forbids eval.
+func ignoreRejection(p js.Value) {
+	p.Call("catch", js.Global().Get("Function").Get("prototype"))
 }
 
 // WriteTextThen writes text as WriteText does, and gives done what the
@@ -532,6 +537,7 @@ func (shell) OpenExternal(url string) error {
 }
 func (shell) OpenPath(string) error                  { return errUnsupported }
 func (shell) ShowItemInFolder(string)                {}
+func (shell) RevealItem(_ string, done func(error))  { done(platform.ErrUnsupported) }
 func (shell) TrashItem(string) error                 { return errUnsupported }
 func (shell) TrashItemResult(string) (string, error) { return "", platform.ErrUnsupported }
 func (shell) PreviewItem(string) error               { return errUnsupported }

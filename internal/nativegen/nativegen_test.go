@@ -200,6 +200,13 @@ func TestScaffoldBuildsRustZig(t *testing.T) {
 			t.Logf("no %s", tool)
 			continue
 		}
+		if lang == "zig" && runtime.GOOS == "windows" && runtime.GOARCH == "arm64" {
+			// Zig 0.16's aarch64 build crashes there, and its x86_64 one,
+			// emulated, now and then never exits. Building for x86_64 as
+			// it does, it checks only what Windows on x86_64 does.
+			t.Log("no Zig that runs reliably on Windows on ARM")
+			continue
+		}
 		for _, src := range []string{"", string(clash)} {
 			dir := filepath.Join(t.TempDir(), "greeting")
 			if err := Scaffold(dir, "greeting", nil); err != nil {
@@ -343,5 +350,34 @@ func TestIsModuleCRLF(t *testing.T) {
 	}
 	if len(stale) != 0 {
 		t.Fatalf("Stale reported %v for CRLF-encoded generated Go file", stale)
+	}
+}
+
+// An asynchronous method that returns an object hands a result that comes
+// once its context is done to native.Drop, which closes it, rather than
+// losing it with the object open; one returning values that copy has
+// nothing to close.
+func TestLateObjectsClose(t *testing.T) {
+	m, err := Load("testdata/clash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := GenerateGo(m, nil, SwiftPlatforms{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := func(name string) string {
+		s := string(src)
+		i := strings.Index(s, ") "+name+"(")
+		if i < 0 {
+			t.Fatalf("no method %s in:\n%s", name, s)
+		}
+		return s[i : i+strings.Index(s[i:], "\n}\n")]
+	}
+	if d := body("D"); !strings.Contains(d, "CallContextLate(") || !strings.Contains(d, "_native.Drop(_wrapB(_d.Uint()))") {
+		t.Errorf("D, which returns an object, closes none that comes late:\n%s", d)
+	}
+	if g := body("G"); strings.Contains(g, "CallContextLate(") {
+		t.Errorf("G, which returns no object, reads a late result:\n%s", g)
 	}
 }

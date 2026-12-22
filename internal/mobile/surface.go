@@ -127,8 +127,16 @@ func (s *surface) Insets() platform.Insets {
 	return in
 }
 
+// Reserved is what iOS keeps of the window: the iPhone Duo's fold and
+// camera, and the edge of its bars in a column. Android reports none.
+func (s *surface) Reserved() platform.Reserved { return s.w.reserved }
+
 func (s *surface) RequestFrame() {
 	if s.pending || s.gone {
+		return
+	}
+	if s.w.b.background {
+		s.deferred = true
 		return
 	}
 	s.pending = true
@@ -327,10 +335,15 @@ func (s *surface) CanStack() bool { return !s.w.opts.OwnScene && s.w.parent == n
 func (s *surface) StackMoves() bool { return runtime.GOOS == "ios" }
 
 func (s *surface) SetStack(screens []platform.StackScreen) {
-	c := wire.SetStack{ID: s.w.id, Titles: make([]string, len(screens)), Keys: make([]string, len(screens)), HideTabs: make([]bool, len(screens))}
+	c := wire.SetStack{ID: s.w.id, Titles: make([]string, len(screens)), Keys: make([]string, len(screens)),
+		HideTabs: make([]bool, len(screens)), PreventPop: make([]bool, len(screens))}
 	for i, sc := range screens {
 		c.Titles[i], c.Keys[i] = sc.Title, strconv.FormatUint(sc.Key, 10)
 		c.HideTabs[i] = sc.HideTabs
+		c.PreventPop[i] = sc.PreventPop
+	}
+	if !s.w.placed {
+		s.w.stack = &c // told again once the window has a place
 	}
 	s.w.b.call(&c, &wire.SetStackReply{})
 }
@@ -446,8 +459,8 @@ func (s *surface) touch(e *wire.TouchEvent) {
 		} else {
 			s.taps = 1
 		}
-		s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: e.X, Y: e.Y, Touch: true, Pointer: platform.PointerTouch})
-		s.send(platform.SurfaceEvent{Kind: platform.PointerDown, X: e.X, Y: e.Y, Clicks: s.taps, Touch: true, Pointer: platform.PointerTouch, TouchTime: e.Time})
+		s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: e.X, Y: e.Y, Touch: true, Pointer: platform.PointerTouch, Time: e.Time * 1000})
+		s.send(platform.SurfaceEvent{Kind: platform.PointerDown, X: e.X, Y: e.Y, Clicks: s.taps, Touch: true, Pointer: platform.PointerTouch, TouchTime: e.Time, Time: e.Time * 1000})
 	case "move":
 		if _, ok := s.fingers[e.Pointer]; !ok {
 			return
@@ -457,14 +470,14 @@ func (s *surface) touch(e *wire.TouchEvent) {
 			d := s.spread()
 			if s.pinchDist > 0 && d > 0 {
 				cx, cy := s.center()
-				s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: cx, Y: cy, Touch: true, Pointer: platform.PointerTouch})
+				s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: cx, Y: cy, Touch: true, Pointer: platform.PointerTouch, Time: e.Time * 1000})
 				s.send(platform.SurfaceEvent{Kind: platform.PointerZoom, X: cx, Y: cy, Scale: d / s.pinchDist, Touch: true})
 			}
 			s.pinchDist = d
 			return
 		}
 		if s.touching && e.Pointer == s.primary {
-			s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: e.X, Y: e.Y, Touch: true, Pointer: platform.PointerTouch, TouchTime: e.Time})
+			s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: e.X, Y: e.Y, Touch: true, Pointer: platform.PointerTouch, TouchTime: e.Time, Time: e.Time * 1000})
 		}
 	case "up", "cancel":
 		delete(s.fingers, e.Pointer)
@@ -481,7 +494,7 @@ func (s *surface) touch(e *wire.TouchEvent) {
 			s.cancel()
 			return
 		}
-		s.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: e.X, Y: e.Y, Clicks: s.taps, Touch: true, Pointer: platform.PointerTouch, TouchTime: e.Time})
+		s.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: e.X, Y: e.Y, Clicks: s.taps, Touch: true, Pointer: platform.PointerTouch, TouchTime: e.Time, Time: e.Time * 1000})
 		s.send(platform.SurfaceEvent{Kind: platform.PointerLeave, Touch: true})
 		s.lastTapX, s.lastTapY, s.lastTapTime = e.X, e.Y, e.Time
 	}
@@ -571,14 +584,17 @@ func (s *surface) mouse(e *wire.TouchEvent) {
 	switch e.Phase {
 	case "down":
 		s.mouseButton = button
-		s.send(platform.SurfaceEvent{Kind: platform.PointerDown, X: e.X, Y: e.Y, Button: button, Clicks: 1, Pointer: pointer, Pressure: pressure})
+		s.send(platform.SurfaceEvent{Kind: platform.PointerDown, X: e.X, Y: e.Y, Button: button, Clicks: 1, Pointer: pointer, Pressure: pressure,
+			Time: e.Time * 1000, TiltX: e.TiltX, TiltY: e.TiltY, Twist: e.Twist})
 	case "up":
 		// The one that went down: a release tells of none held any more.
-		s.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: e.X, Y: e.Y, Button: s.mouseButton, Clicks: 1, Pointer: pointer})
+		s.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: e.X, Y: e.Y, Button: s.mouseButton, Clicks: 1, Pointer: pointer,
+			Time: e.Time * 1000, TiltX: e.TiltX, TiltY: e.TiltY, Twist: e.Twist})
 	case "cancel":
 		s.send(platform.SurfaceEvent{Kind: platform.PointerLeave})
 	default:
-		s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: e.X, Y: e.Y, Pointer: pointer, Pressure: pressure})
+		s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: e.X, Y: e.Y, Pointer: pointer, Pressure: pressure,
+			Time: e.Time * 1000, TiltX: e.TiltX, TiltY: e.TiltY, Twist: e.Twist})
 	}
 }
 
@@ -754,6 +770,13 @@ func (b *Backend) handleSurface(op uint64, r *wire.Reader, w *wire.Writer) bool 
 		e.Decode(r)
 		if s := sf(e.ID); s != nil {
 			s.send(platform.SurfaceEvent{Kind: platform.SurfaceStackPopped, To: e.Depth})
+		}
+	case wire.EventStackPopAttempt:
+		var e wire.StackPopAttemptEvent
+		e.Decode(r)
+		if s := sf(e.ID); s != nil {
+			key, _ := strconv.ParseUint(e.Key, 10, 64)
+			s.send(platform.SurfaceEvent{Kind: platform.SurfaceStackPopAttempt, ID: key})
 		}
 	case wire.EventStatusBarTapped:
 		if w := b.front(); w != nil && w.s != nil {

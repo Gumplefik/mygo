@@ -550,6 +550,42 @@ func evalLine(d unsafe.Pointer, x Attr) {
 	sa.Put(d, op.Off, uint(op.Unit), v)
 }
 
+// TextTrimValue is what an attribute of a textTrim takes: a TextTrim, or a function, signal or memo
+// giving one, which the element follows.
+type TextTrimValue interface {
+	TextTrim | func() TextTrim | *reactive.Signal[TextTrim] | *reactive.Memo[TextTrim]
+}
+
+func trimConst(op *sa.Op, v TextTrim) Attr {
+	if v == 0 {
+		return Attr{}
+	}
+	var a, b uint64
+	var p unsafe.Pointer
+	a = uint64(v)
+	return sa.Make(op, a, b, p)
+}
+
+// trimOf returns the attribute of op for the constant at p, of the type t
+// points to, if it is one.
+func trimOf(op *sa.Op, t any, p unsafe.Pointer) (Attr, bool) {
+	switch t.(type) {
+	case *TextTrim:
+		return trimConst(op, *(*TextTrim)(p)), true
+	}
+	return Attr{}, false
+}
+
+func evalTrim(d unsafe.Pointer, x Attr) {
+	op := sa.OpOf(&x)
+	a, _, p := sa.Words(x)
+	v := sa.Read[TextTrim](sa.Src(a), p)
+	if v == 0 {
+		return
+	}
+	sa.Put(d, op.Off, uint(op.Unit), v)
+}
+
 // WeightValue is what an attribute of a weight takes: a Weight or a number, or a function, signal or memo
 // giving one, which the element follows.
 type WeightValue interface {
@@ -750,7 +786,10 @@ var heightEval = sa.Op{Name: "Height", Kind: sa.KindReactive, Bind: sa.BindEval,
 
 // MinWidth bounds the element's width from below. In a row, an
 // element shrinks no further than the Width it sets or its widest word,
-// or its MinWidth when set (CSS's min-width: auto).
+// or its MinWidth when set (CSS's min-width: auto). In a parent that
+// scrolls sideways, a percentage is of what the parent shows:
+// s.MinWidth(s.Fill) makes the element at least as wide as the
+// scrollport, and wider as its content needs, as CSS's min-width: 100%.
 func MinWidth[V LengthValue](v V) Attr {
 	if x, ok := lenOf(&minWidthOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
 		return x
@@ -768,7 +807,9 @@ var minWidthOp = sa.Op{Name: "MinWidth", Unit: sa.UMinWidth, WordSize: uint8(uns
 
 var minWidthEval = sa.Op{Name: "MinWidth", Kind: sa.KindReactive, Bind: sa.BindEval, Unit: sa.UMinWidth, Off: sa.OffMinWidth, Eval: evalLen}
 
-// MinHeight bounds the element's height from below.
+// MinHeight bounds the element's height from below. In a parent
+// that scrolls down, a percentage is of what the parent shows, as
+// MinWidth's.
 func MinHeight[V LengthValue](v V) Attr {
 	if x, ok := lenOf(&minHeightOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
 		return x
@@ -786,7 +827,9 @@ var minHeightOp = sa.Op{Name: "MinHeight", Unit: sa.UMinHeight, WordSize: uint8(
 
 var minHeightEval = sa.Op{Name: "MinHeight", Kind: sa.KindReactive, Bind: sa.BindEval, Unit: sa.UMinHeight, Off: sa.OffMinHeight, Eval: evalLen}
 
-// MaxWidth bounds the element's width from above.
+// MaxWidth bounds the element's width from above. In a parent
+// that scrolls sideways, a percentage is of what the parent shows, as
+// MinWidth's.
 func MaxWidth[V LengthValue](v V) Attr {
 	if x, ok := lenOf(&maxWidthOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
 		return x
@@ -804,7 +847,9 @@ var maxWidthOp = sa.Op{Name: "MaxWidth", Unit: sa.UMaxWidth, WordSize: uint8(uns
 
 var maxWidthEval = sa.Op{Name: "MaxWidth", Kind: sa.KindReactive, Bind: sa.BindEval, Unit: sa.UMaxWidth, Off: sa.OffMaxWidth, Eval: evalLen}
 
-// MaxHeight bounds the element's height from above.
+// MaxHeight bounds the element's height from above. In a parent
+// that scrolls down, a percentage is of what the parent shows, as
+// MinHeight's.
 func MaxHeight[V LengthValue](v V) Attr {
 	if x, ok := lenOf(&maxHeightOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
 		return x
@@ -2525,6 +2570,188 @@ var marginEndEval = sa.Op{Name: "MarginEnd", Kind: sa.KindReactive, Bind: sa.Bin
 	putSide(d, &marginEnd, readNumber(a, p))
 }}
 
+// HitSlopX is the hit slop on the left and the right, the
+// other sides staying.
+func HitSlopX[V NumberValue](v V) Attr {
+	if x, ok := numOf(&hitSlopXOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
+		return x
+	}
+	switch x := any(v).(type) {
+	case func() float32, *reactive.Signal[float32], *reactive.Memo[float32], func() float64, *reactive.Signal[float64], *reactive.Memo[float64]:
+		return reactiveNum(&hitSlopXEval, x)
+	}
+	panic("unreachable")
+}
+
+var hitSlopXOp = sa.Op{Name: "HitSlopX", Unit: sa.UHitSlopLeft, Off: sa.OffHitSlopLeft, Decode: func(d unsafe.Pointer, x Attr) {
+	a, _, _ := sa.Words(x)
+	putSide(d, &hitslopX, f32(a))
+}}
+
+var hitSlopXEval = sa.Op{Name: "HitSlopX", Kind: sa.KindReactive, Bind: sa.BindEval, Unit: sa.UHitSlopLeft, Off: sa.OffHitSlopLeft, Eval: func(d unsafe.Pointer, x Attr) {
+	a, _, p := sa.Words(x)
+	putSide(d, &hitslopX, readNumber(a, p))
+}}
+
+// HitSlopY is the hit slop on the top and the bottom, the
+// other sides staying.
+func HitSlopY[V NumberValue](v V) Attr {
+	if x, ok := numOf(&hitSlopYOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
+		return x
+	}
+	switch x := any(v).(type) {
+	case func() float32, *reactive.Signal[float32], *reactive.Memo[float32], func() float64, *reactive.Signal[float64], *reactive.Memo[float64]:
+		return reactiveNum(&hitSlopYEval, x)
+	}
+	panic("unreachable")
+}
+
+var hitSlopYOp = sa.Op{Name: "HitSlopY", Unit: sa.UHitSlopTop, Off: sa.OffHitSlopTop, Decode: func(d unsafe.Pointer, x Attr) {
+	a, _, _ := sa.Words(x)
+	putSide(d, &hitslopY, f32(a))
+}}
+
+var hitSlopYEval = sa.Op{Name: "HitSlopY", Kind: sa.KindReactive, Bind: sa.BindEval, Unit: sa.UHitSlopTop, Off: sa.OffHitSlopTop, Eval: func(d unsafe.Pointer, x Attr) {
+	a, _, p := sa.Words(x)
+	putSide(d, &hitslopY, readNumber(a, p))
+}}
+
+// HitSlopTop is the hit slop on the top, the other sides
+// staying.
+func HitSlopTop[V NumberValue](v V) Attr {
+	if x, ok := numOf(&hitSlopTopOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
+		return x
+	}
+	switch x := any(v).(type) {
+	case func() float32, *reactive.Signal[float32], *reactive.Memo[float32], func() float64, *reactive.Signal[float64], *reactive.Memo[float64]:
+		return reactiveNum(&hitSlopTopEval, x)
+	}
+	panic("unreachable")
+}
+
+var hitSlopTopOp = sa.Op{Name: "HitSlopTop", Unit: sa.UHitSlopTop, Off: sa.OffHitSlopTop, Decode: func(d unsafe.Pointer, x Attr) {
+	a, _, _ := sa.Words(x)
+	putSide(d, &hitslopTop, f32(a))
+}}
+
+var hitSlopTopEval = sa.Op{Name: "HitSlopTop", Kind: sa.KindReactive, Bind: sa.BindEval, Unit: sa.UHitSlopTop, Off: sa.OffHitSlopTop, Eval: func(d unsafe.Pointer, x Attr) {
+	a, _, p := sa.Words(x)
+	putSide(d, &hitslopTop, readNumber(a, p))
+}}
+
+// HitSlopRight is the hit slop on the right, the other sides
+// staying.
+func HitSlopRight[V NumberValue](v V) Attr {
+	if x, ok := numOf(&hitSlopRightOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
+		return x
+	}
+	switch x := any(v).(type) {
+	case func() float32, *reactive.Signal[float32], *reactive.Memo[float32], func() float64, *reactive.Signal[float64], *reactive.Memo[float64]:
+		return reactiveNum(&hitSlopRightEval, x)
+	}
+	panic("unreachable")
+}
+
+var hitSlopRightOp = sa.Op{Name: "HitSlopRight", Unit: sa.UHitSlopRight, Off: sa.OffHitSlopRight, Decode: func(d unsafe.Pointer, x Attr) {
+	a, _, _ := sa.Words(x)
+	putSide(d, &hitslopRight, f32(a))
+}}
+
+var hitSlopRightEval = sa.Op{Name: "HitSlopRight", Kind: sa.KindReactive, Bind: sa.BindEval, Unit: sa.UHitSlopRight, Off: sa.OffHitSlopRight, Eval: func(d unsafe.Pointer, x Attr) {
+	a, _, p := sa.Words(x)
+	putSide(d, &hitslopRight, readNumber(a, p))
+}}
+
+// HitSlopBottom is the hit slop on the bottom, the other sides
+// staying.
+func HitSlopBottom[V NumberValue](v V) Attr {
+	if x, ok := numOf(&hitSlopBottomOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
+		return x
+	}
+	switch x := any(v).(type) {
+	case func() float32, *reactive.Signal[float32], *reactive.Memo[float32], func() float64, *reactive.Signal[float64], *reactive.Memo[float64]:
+		return reactiveNum(&hitSlopBottomEval, x)
+	}
+	panic("unreachable")
+}
+
+var hitSlopBottomOp = sa.Op{Name: "HitSlopBottom", Unit: sa.UHitSlopBottom, Off: sa.OffHitSlopBottom, Decode: func(d unsafe.Pointer, x Attr) {
+	a, _, _ := sa.Words(x)
+	putSide(d, &hitslopBottom, f32(a))
+}}
+
+var hitSlopBottomEval = sa.Op{Name: "HitSlopBottom", Kind: sa.KindReactive, Bind: sa.BindEval, Unit: sa.UHitSlopBottom, Off: sa.OffHitSlopBottom, Eval: func(d unsafe.Pointer, x Attr) {
+	a, _, p := sa.Words(x)
+	putSide(d, &hitslopBottom, readNumber(a, p))
+}}
+
+// HitSlopLeft is the hit slop on the left, the other sides
+// staying.
+func HitSlopLeft[V NumberValue](v V) Attr {
+	if x, ok := numOf(&hitSlopLeftOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
+		return x
+	}
+	switch x := any(v).(type) {
+	case func() float32, *reactive.Signal[float32], *reactive.Memo[float32], func() float64, *reactive.Signal[float64], *reactive.Memo[float64]:
+		return reactiveNum(&hitSlopLeftEval, x)
+	}
+	panic("unreachable")
+}
+
+var hitSlopLeftOp = sa.Op{Name: "HitSlopLeft", Unit: sa.UHitSlopLeft, Off: sa.OffHitSlopLeft, Decode: func(d unsafe.Pointer, x Attr) {
+	a, _, _ := sa.Words(x)
+	putSide(d, &hitslopLeft, f32(a))
+}}
+
+var hitSlopLeftEval = sa.Op{Name: "HitSlopLeft", Kind: sa.KindReactive, Bind: sa.BindEval, Unit: sa.UHitSlopLeft, Off: sa.OffHitSlopLeft, Eval: func(d unsafe.Pointer, x Attr) {
+	a, _, p := sa.Words(x)
+	putSide(d, &hitslopLeft, readNumber(a, p))
+}}
+
+// HitSlopStart is the hit slop where lines start, as PaddingStart.
+func HitSlopStart[V NumberValue](v V) Attr {
+	if x, ok := numOf(&hitSlopStartOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
+		return x
+	}
+	switch x := any(v).(type) {
+	case func() float32, *reactive.Signal[float32], *reactive.Memo[float32], func() float64, *reactive.Signal[float64], *reactive.Memo[float64]:
+		return reactiveNum(&hitSlopStartEval, x)
+	}
+	panic("unreachable")
+}
+
+var hitSlopStartOp = sa.Op{Name: "HitSlopStart", Unit: sa.UHitSlopLeft, Off: sa.OffHitSlopLeft, Decode: func(d unsafe.Pointer, x Attr) {
+	a, _, _ := sa.Words(x)
+	putSide(d, &hitslopStart, f32(a))
+}}
+
+var hitSlopStartEval = sa.Op{Name: "HitSlopStart", Kind: sa.KindReactive, Bind: sa.BindEval, Unit: sa.UHitSlopLeft, Off: sa.OffHitSlopLeft, Eval: func(d unsafe.Pointer, x Attr) {
+	a, _, p := sa.Words(x)
+	putSide(d, &hitslopStart, readNumber(a, p))
+}}
+
+// HitSlopEnd is the hit slop where lines end, as PaddingStart.
+func HitSlopEnd[V NumberValue](v V) Attr {
+	if x, ok := numOf(&hitSlopEndOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
+		return x
+	}
+	switch x := any(v).(type) {
+	case func() float32, *reactive.Signal[float32], *reactive.Memo[float32], func() float64, *reactive.Signal[float64], *reactive.Memo[float64]:
+		return reactiveNum(&hitSlopEndEval, x)
+	}
+	panic("unreachable")
+}
+
+var hitSlopEndOp = sa.Op{Name: "HitSlopEnd", Unit: sa.UHitSlopRight, Off: sa.OffHitSlopRight, Decode: func(d unsafe.Pointer, x Attr) {
+	a, _, _ := sa.Words(x)
+	putSide(d, &hitslopEnd, f32(a))
+}}
+
+var hitSlopEndEval = sa.Op{Name: "HitSlopEnd", Kind: sa.KindReactive, Bind: sa.BindEval, Unit: sa.UHitSlopRight, Off: sa.OffHitSlopRight, Eval: func(d unsafe.Pointer, x Attr) {
+	a, _, p := sa.Words(x)
+	putSide(d, &hitslopEnd, readNumber(a, p))
+}}
+
 // Opacity fades the element and what is inside it as one
 // group, from 0 (not shown) to 1 (opaque, the default), as CSS's opacity
 // does: what overlaps inside it, children or its own background, renders
@@ -2858,6 +3085,34 @@ var breakAllOp = sa.Op{Name: "BreakAll", Unit: sa.UBreakAll, Off: sa.OffBreakAll
 var breakAllEval = sa.Op{Name: "BreakAll", Kind: sa.KindReactive, Bind: sa.BindEval, Unit: sa.UBreakAll, Off: sa.OffBreakAll, Eval: func(d unsafe.Pointer, x Attr) {
 	a, _, p := sa.Words(x)
 	putBreakAll(d, sa.Read[bool](sa.Src(a), p))
+}}
+
+// TextBoxTrim trims the top of the element's text's first line,
+// the bottom of its last, or both (TrimStart, TrimEnd, TrimBoth) to the
+// edges of its fonts that TextBoxEdge gives, as CSS's text-box-trim:
+// s.TextBoxEdge(s.EdgeCap, s.EdgeAlphabetic) from the top of its capitals
+// to its baseline, so that the element's padding is the room around them,
+// whatever the font. The lines move up with the first, and their ink may
+// reach past the box. Text inputs don't trim theirs. It is not inherited.
+func TextBoxTrim[V TextTrimValue](v V) Attr {
+	if x, ok := trimOf(&textBoxTrimOp, any((*V)(nil)), unsafe.Pointer(&v)); ok {
+		return x
+	}
+	switch x := any(v).(type) {
+	case func() TextTrim, *reactive.Signal[TextTrim], *reactive.Memo[TextTrim]:
+		return reactiveOf[TextTrim](&textBoxTrimEval, x)
+	}
+	panic("unreachable")
+}
+
+var textBoxTrimOp = sa.Op{Name: "TextBoxTrim", Unit: sa.UTextBoxTrim, Off: sa.OffTextBoxTrim, Decode: func(d unsafe.Pointer, x Attr) {
+	a, _, _ := sa.Words(x)
+	putTextBoxTrim(d, TextTrim(a))
+}}
+
+var textBoxTrimEval = sa.Op{Name: "TextBoxTrim", Kind: sa.KindReactive, Bind: sa.BindEval, Unit: sa.UTextBoxTrim, Off: sa.OffTextBoxTrim, Eval: func(d unsafe.Pointer, x Attr) {
+	a, _, p := sa.Words(x)
+	putTextBoxTrim(d, sa.Read[TextTrim](sa.Src(a), p))
 }}
 
 // Direction returns the value the attributes give Direction, zero for none.

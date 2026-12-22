@@ -73,6 +73,17 @@ CommonMark 把段落中的单个换行读作空格，因此逐行写成短句的
 
 视图中的文本是一个跨所有块的选区，如在浏览器中那样。复制会把选中的文本放到剪贴板，段落之间有空行，列表项各占一行，表格单元格以制表符分隔；它会以 HTML 格式复制，以便连同格式粘贴到[富文本编辑器](rich-text-editor.md)、邮件或文字处理软件中；也会以 Markdown 格式复制（`transfer.Markdown`）。上下文菜单中的 Copy as Markdown，以及 Shift+Cmd+C（Linux 和 Windows 上为 Shift+Ctrl+C），会复制选区的源文本，补全它截断的强调、代码和链接；没有选区时则复制整个文稿。回复流入时，文本会保持选区。
 
+用 `Options.Menu` 在 Copy as Markdown 后追加操作。打开菜单时，回调会收到选区的 Markdown，没有选区时收到空字符串。例如，聊天应用可以在回复中引用选中的文字，同时保留剪贴板内容。启用 `ShareSelection` 时，菜单由外层容器提供，视图不会调用这个回调。
+
+```go
+opts.Menu = func(m *ui.Menu, selection string) {
+	if selection != "" {
+		m.Separator()
+		m.Item("Quote").OnClick(func() { quote(selection) })
+	}
+}
+```
+
 `ShareSelection` 把选区交给视图周围的 `Selectable` 容器，例如跨越聊天各条消息的一个选区。在另一个视图中共享选区的视图（例如 `Code` 钩子由一段 Markdown 代码块生成的视图）共享那个视图的选区，那个视图的 Copy as Markdown 会把它的文本复制为它自己源文本的 Markdown。
 
 ### 在视图中查找
@@ -90,10 +101,16 @@ markdown.View(doc, nil).HighlightText(found)
 
 ## 链接、提及和图像
 
-默认情况下，指向 `http`、`https` 和 `mailto` 地址的链接在系统浏览器中打开，其他协议的链接（例如 `javascript:`）不做任何事。`OnLink` 改为处理每一次链接单击：
+默认情况下，`#anchor` 链接在视图内滚动，`http`、`https` 和 `mailto` 地址在系统浏览器中打开。其他链接（包括相对路径和 `javascript:` URL）不会触发任何操作。在 `OnLink` 中返回 `true` 表示自行处理或忽略链接，返回 `false` 则保留默认行为。下面的处理器在应用内打开指定的指南，其他链接交给视图处理。
 
 ```go
-opts.OnLink = func(url string) { openLink(url) }
+opts.OnLink = func(url string) bool {
+	if url != "guide.md" {
+		return false
+	}
+	showGuide()
+	return true
+}
 ```
 
 - `LinkColor` 按链接的目标（包括提及、引用和代码链接）为链接文本着色，返回 true 时代替 `Theme.Link`：
@@ -123,18 +140,11 @@ opts.LinkMenu = func(m *ui.Menu, url string) {
 
 ### 锚点
 
-没有设置 `OnLink` 时，指向 `#某个标题` 的链接把视图滚动到该 slug 的标题，脚注引用滚动到它的脚注。`Anchor` 让文档打开在某个标题处，就像文档阅读器打开 `guide.md#install`：它是一个函数（例如信号的 `Get`），返回带或不带 `#` 的 slug。和 GitHub 一样，slug 与前面某个标题相同的标题依次加上 `-1`、`-2` 等：第二个 `## Install` 是 `#install-1`。文档首次显示时、另一个文档替换它时，以及 `Anchor` 变化时，视图把该标题滚动到外围滚动容器的顶部；仍在流式传入的标题会在出现时滚动到。`ViewElement.ScrollToAnchor` 随时滚动到某个锚点，并报告文档中是否有它：
+当 `OnLink` 为 nil 或返回 `false` 时，单击 `#a-heading` 链接只会滚动当前视图，即使多个视图共用同一个 `*markdown.Options`。脚注引用始终直接滚动到对应的脚注，不调用 `OnLink`。`Anchor` 让文档打开在某个标题处，就像文档阅读器打开 `guide.md#install`：它是一个函数（例如信号的 `Get`），返回带或不带 `#` 的 slug。和 GitHub 一样，slug 与前面某个标题相同的标题依次加上 `-1`、`-2` 等：第二个 `## Install` 是 `#install-1`。文档首次显示时、另一个文档替换它时，以及 `Anchor` 变化时，视图把该标题滚动到外围滚动容器的顶部；仍在流式传入的标题会在出现时滚动到。`ViewElement.ScrollToAnchor` 随时滚动到某个锚点，并报告文档中是否有它：
 
 ```go
 anchor := ui.NewSignal("#install")
 opts.Anchor = anchor.Get
-opts.OnLink = func(url string) {
-	if strings.HasPrefix(url, "#") {
-		anchor.Set(url)
-		return
-	}
-	openLink(url)
-}
 
 md := markdown.View(guide, &opts)
 // Later, from a table of contents:
@@ -158,6 +168,19 @@ opts.AnchorBlock = func(d *parser.Document, name string) int {
 ```
 
 表格的行或单元格会把整个表格滚动到可见处。文档属于视图：只读取它，不要修改它。
+
+### 目录
+
+`md.Headings()` 按文档顺序返回当前展示的顶层 Markdown 标题，每项包含 `Text`、`Level` 和 `Anchor`。重名锚点沿用视图的内置编号规则，引用块或列表中的标题也会占用名称。侧栏可以把锚点交给 `md.ScrollToAnchor` 来跳转。
+
+```go
+ui.For(md.Headings, func(h markdown.Heading) string { return h.Anchor }, func(h markdown.Heading) {
+	ui.Button(h.Text).Style(s.Margin(0, 0, 0, float32(h.Level-1)*12)).
+		OnClick(func() { md.ScrollToAnchor(h.Anchor) })
+})
+```
+
+目录会跟随源文档的编辑，以及流式视图逐步展示的标题。视图从已有的解析结果中读取标题，标题变化时才更新目录。
 
 ### 链接图标
 

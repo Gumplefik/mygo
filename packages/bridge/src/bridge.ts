@@ -3,9 +3,9 @@
 import { contextTarget } from "./context-menu";
 import { find, stopFind } from "./find";
 import { type FitLimits, fitContent } from "./fit-content";
-import { fetchTransport, ipcURL } from "./ipc";
 import { createRuntime } from "./runtime";
 import { watchThemeColor } from "./theme-color";
+import { transport } from "./transport";
 import type { BridgeConfig, ThemePreferences } from "./types";
 import { markWindowActive } from "./window-active";
 
@@ -27,7 +27,7 @@ let rootStyle: HTMLStyleElement | null = null;
   const w = window as any;
   if (w.__mygo) return;
 
-  const raw = transport(w);
+  const raw = transport(w, __MYGO_CONFIG__.ipc);
   if (!raw) return;
   // Only this closure knows the secret: the handler is also reachable from
   // iframes, whose messages Go must ignore.
@@ -272,35 +272,4 @@ function setRootStyle(css: string): void {
   };
   if (document.documentElement) attach();
   else document.addEventListener("DOMContentLoaded", attach, { once: true });
-}
-
-interface Transport {
-  /** Posts a message; an urgent one may overtake those waiting (ipc.ts). */
-  post(message: string, urgent?: boolean): void;
-  /** Posts File objects along with a message (WebView2). */
-  postWithFiles?(message: string, files: FileList): void;
-  /** The page is left, or shows again from the back-forward cache. */
-  hide?(): void;
-  show?(): void;
-}
-
-function transport(w: any): Transport | null {
-  const handler = w.webkit?.messageHandlers?.mygo;
-  if (handler) {
-    const post = (m: string) => handler.postMessage(m);
-    const ipc = __MYGO_CONFIG__.ipc;
-    const url = ipc && typeof fetch === "function" ? ipcURL(ipc, w.location) : null;
-    return url ? fetchTransport(url, post) : { post };
-  }
-  // Android's web view: the host's JavaScript interface.
-  const android = w.mygoAndroid;
-  if (android) return { post: (m) => android.postMessage(m) };
-  const webview = w.chrome?.webview;
-  if (!webview) return null;
-  return {
-    post: (m) => webview.postMessage(m),
-    postWithFiles: webview.postMessageWithAdditionalObjects
-      ? (m, files) => webview.postMessageWithAdditionalObjects(m, files)
-      : undefined,
-  };
 }

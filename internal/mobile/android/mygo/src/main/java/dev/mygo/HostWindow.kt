@@ -38,6 +38,9 @@ abstract class HostWindow(val context: Context, val id: Long) {
         val h = if (view.height > 0) view.height else root.height
         val bars = HostImpl.bars
         val below = root.height - (y + h)
+        // Native UI keeps what it holds clear of the bars, or scrolls it out of
+        // the window, where they don't cover it: only the keyboard can.
+        if (holder != null) return intArrayOf(0, 0, 0, 0, if (HostImpl.ime.bottom > 0) maxOf(0, HostImpl.ime.bottom - below) else 0)
         val right = root.width - (x + w)
         return intArrayOf(
             maxOf(0, bars.top - y), maxOf(0, bars.left - x), maxOf(0, bars.bottom - below), maxOf(0, bars.right - right),
@@ -56,7 +59,7 @@ abstract class HostWindow(val context: Context, val id: Long) {
         val size = doubleArrayOf(w / d, h / d, d, c[0] / d, c[1] / d, c[2] / d, c[3] / d, c[4] / d)
         if (last?.contentEquals(size) == true) return
         last = size
-        Go.send(Event.resized(id, size[0], size[1], size[2], size[3], size[4], size[5], size[6], size[7]))
+        Go.send(Event.resized(id, size[0], size[1], size[2], size[3], size[4], size[5], size[6], size[7], DoubleArray(0), DoubleArray(0), ""))
     }
 
     /** The insets changed: lays the window out again and tells Go. */

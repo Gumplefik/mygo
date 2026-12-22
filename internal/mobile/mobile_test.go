@@ -1,6 +1,7 @@
 package mobile
 
 import (
+	"errors"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -148,6 +149,23 @@ func startBackendApp(t *testing.T) (*Backend, *fakeHost, *app) {
 	wait.For(t, "the app to be ready", a.ready)
 	t.Cleanup(b.Quit)
 	return b, h, a
+}
+
+// Phones can share a file but cannot select it in a file manager.
+func TestRevealItemUnsupported(t *testing.T) {
+	b, h := startBackend(t)
+	var err error
+	onMain(b, func() {
+		b.Shell().(platform.FileManager).RevealItem("/report.pdf", func(e error) { err = e })
+	})
+	if !errors.Is(err, errors.ErrUnsupported) || h.called(wire.CallShareFile) {
+		t.Fatalf("RevealItem = %v, shared = %v", err, h.called(wire.CallShareFile))
+	}
+	onMain(b, func() { b.Shell().(platform.FileManager).ShowItemInFolder("/report.pdf") })
+	h.onUI(func() {}) // drain the share request
+	if !h.called(wire.CallShareFile) {
+		t.Error("ShowItemInFolder did not share the file")
+	}
 }
 
 // TestOpenFilesEvent keeps all staged paths in one OnOpenFile delivery.
@@ -311,6 +329,74 @@ func TestMessageBox(t *testing.T) {
 	}
 }
 
+// The app's badge reaches the host, which sets the icon, and is what Badge
+// reports; text that is not a non-negative count leaves it as it was.
+func TestAppBadge(t *testing.T) {
+	t.Run("sets and clears", func(t *testing.T) {
+		b, h := startBackend(t)
+		var mu sync.Mutex
+		var counts []int
+		h.answer = func(op uint64, r *wire.Reader) []byte {
+			if op == wire.CallSetAppBadge {
+				mu.Lock()
+				counts = append(counts, r.Int())
+				mu.Unlock()
+			}
+			return nil
+		}
+		badge := func(label string) string {
+			got := make(chan string, 1)
+			onMain(b, func() {
+				b.App().SetBadge(label)
+				got <- b.App().Badge()
+			})
+			return wait.For(t, "the badge", got)
+		}
+		if got := badge("3"); got != "3" {
+			t.Errorf("Badge = %q, want 3", got)
+		}
+		if got := badge("new"); got != "3" {
+			t.Errorf("Badge after text = %q, want 3", got)
+		}
+		if got := badge("-1"); got != "3" {
+			t.Errorf("Badge after negative = %q, want 3", got)
+		}
+		if got := badge(""); got != "" {
+			t.Errorf("Badge after clearing = %q, want none", got)
+		}
+		if got := badge("5"); got != "5" {
+			t.Errorf("Badge = %q, want 5", got)
+		}
+		if got := badge("0"); got != "" {
+			t.Errorf("Badge after zero = %q, want none", got)
+		}
+		// Leave a non-zero badge to check the next backend starts clean.
+		if got := badge("7"); got != "7" {
+			t.Errorf("Badge = %q, want 7", got)
+		}
+		wait.Until(t, "the host to receive badge calls", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(counts) >= 5
+		})
+		mu.Lock()
+		gotCounts := slices.Clone(counts)
+		mu.Unlock()
+		wantCounts := []int{3, 0, 5, 0, 7}
+		if !slices.Equal(gotCounts, wantCounts) {
+			t.Errorf("SetAppBadge counts = %v, want %v", gotCounts, wantCounts)
+		}
+	})
+	t.Run("isolated per backend", func(t *testing.T) {
+		b, _ := startBackend(t)
+		got := make(chan string, 1)
+		onMain(b, func() { got <- b.App().Badge() })
+		if v := wait.For(t, "initial badge", got); v != "" {
+			t.Errorf("initial Badge = %q, want none", v)
+		}
+	})
+}
+
 // A plugin view the host refuses (no view of that type in this app,
 // the Swift host's error reply) must not stay registered as a child
 // of its parent: every retried creation would otherwise leave
@@ -366,5 +452,29 @@ func TestMainBeforeInit(t *testing.T) {
 	})
 	if r := <-got; !r.main || r.off {
 		t.Errorf("main passes for the main thread: %v, a goroutine it starts: %v; want true, false", r.main, r.off)
+	}
+}
+
+// TestMainThreadAskedAsInitRuns asks from a goroutine main starts before
+// App.Run while Run's Init takes the main thread: under -race, the two
+// must not race.
+func TestMainThreadAskedAsInitRuns(t *testing.T) {
+	h := newFakeHost(t)
+	theHost = h
+	t.Cleanup(func() { theHost = nil })
+	b := New()
+	h.b = b
+	a := &app{b: b, ready: make(chan struct{})}
+	defer mainGoroutine.Store(0)
+	off, inited := make(chan bool), make(chan error, 1)
+	go runMain(func() {
+		go func() { off <- b.IsMainThread() }()
+		inited <- b.Init(a, platform.AppOptions{})
+	})
+	if err := wait.For(t, "the app to be initialized", inited); err != nil {
+		t.Fatal(err)
+	}
+	if wait.For(t, "a goroutine main starts to ask", off) {
+		t.Error("a goroutine main starts passes for the main thread")
 	}
 }

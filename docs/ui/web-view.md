@@ -216,6 +216,12 @@ ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 })
 ```
 
+On Windows, WebView2 draws no more than about 16k pixels of a view, so a
+page taller than 8192 physical pixels lays out that tall and scrolls to
+the part on screen. Measure the page's height with
+`document.documentElement.scrollHeight`, or add `scrollY` to an
+element's `getBoundingClientRect()`.
+
 ## Its page and typed client
 
 The page of a web view works like a window's page (see
@@ -273,11 +279,26 @@ Because the page is composited by the OS rather than painted by MyGo:
   window rather than nested inside the native UI tree.
 - Browsers (`GOOS=js`) have no embedded web views.
 
-In tests, `tt.WebViewAt(p)` returns the web view that takes the pointer
-at `p` as the last frame showed it, nil where something paints over it:
+## In tests
+
+A `ui.Tester` has no window to make a web view with, so tests show a
+`*ui.TestWebView` where the app shows its window's: the element lays out,
+paints its hole and takes the pointer and Tab as with a real one. Its
+`Page`, an `image.Image`, is what `tt.Image()` draws in the hole,
+stretched over it, cut to its corners and to the scroll containers around
+it, under what paints over it, so a picture of the page takes part in
+comparisons of images. It runs no page; nil leaves the hole empty.
 
 ```go
-tt := ui.NewTester(view, 400, 300)
+var page ui.NativeWebView = &ui.TestWebView{Page: snapshot} // win.NewWebView(...) in the app
+tt := ui.NewTester(func() { ui.WebView(page).Style(s.Width(400), s.Height(225)) }, 400, 300)
+img := tt.Image() // the snapshot where the page shows
+```
+
+`tt.WebViewAt(p)` returns the web view that takes the pointer at `p` as
+the last frame showed it, nil where something paints over it:
+
+```go
 if tt.WebViewAt(ui.Point{X: 200, Y: 200}) != page {
 	t.Error("the menu's panel covers the page")
 }

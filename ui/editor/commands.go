@@ -5,10 +5,27 @@ import (
 	"strings"
 )
 
+// runRetried runs a command from outside the editor's input, as a menu
+// item or the app does, as retry runs the input's.
+func (ed *editor) runRetried(cmd Command) bool {
+	return ed.retry(func() bool { return ed.run(cmd) })
+}
+
 // run runs a command, and reports whether it did something.
 func (ed *editor) run(cmd Command) bool {
+	if !ed.o.folding && ed.o.diffSide == 0 {
+		// NoFolding: nothing new folds, what is folded can still unfold.
+		switch cmd {
+		case Fold, FoldAll, FoldRecursive, FoldSelection,
+			FoldLevel1, FoldLevel2, FoldLevel3, FoldLevel4, FoldLevel5, FoldLevel6, FoldLevel7, FoldLevel8, FoldLevel9:
+			return false
+		}
+	}
 	r := &ed.view.text
 	extra := ed.wordChars()
+	if step, ok := commandSteps[cmd]; ok {
+		defer ed.naming(step)()
+	}
 	switch cmd {
 	case MoveLeft, SelectLeft:
 		return ed.move(cmd == SelectLeft, func(s sel) int {
@@ -312,10 +329,7 @@ func (ed *editor) run(cmd Command) bool {
 	case Unfold:
 		return ed.unfoldAt(ed.primary().head, false)
 	case ToggleFold:
-		if !ed.unfoldAt(ed.primary().head, false) {
-			return ed.foldAt(ed.primary().head)
-		}
-		return true
+		return ed.unfoldAt(ed.primary().head, false) || ed.run(Fold)
 	case FoldAll:
 		return ed.foldLevel(0)
 	case UnfoldAll:
@@ -422,7 +436,7 @@ func (ed *editor) move(extend bool, fn func(sel) int) bool {
 // as moving the carets does, and closes the completions.
 func (ed *editor) endGroup() {
 	if b := ed.buf(); b != nil {
-		b.endGroup()
+		b.EndGroup()
 	}
 	ed.complete.close()
 }

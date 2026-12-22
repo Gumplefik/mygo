@@ -239,3 +239,104 @@ func TestTooltipEntersAndExits(t *testing.T) {
 		t.Errorf("once out, G=%d", v)
 	}
 }
+
+func TestExitingLayerRootKeepsChildrenUntilFinished(t *testing.T) {
+	open := NewSignal(true)
+	tt := NewTester(func() {
+		Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(20), style.Align(style.Start)).Children(func() {
+			a := Box().Label("anchor").Style(style.Width(40), style.Height(20))
+			PopoverBase(a, open, func(p Element) {
+				p.Style(style.Width(80), style.Height(40), style.Background(style.RGB(255, 255, 255)),
+					Animate(slowLinear), style.Enter(style.Opacity(0)), style.Exit(style.Opacity(0)))
+				Text("Keep me").Style(style.TextColor(style.RGB(0, 0, 0)))
+			})
+		})
+	}, 200, 200)
+	tt.Advance(2 * time.Second)
+	open.Set(false)
+	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
+	if len(tt.e.layers) != 1 || !tt.e.layers[0].ghost {
+		t.Fatalf("expected one ghost layer exiting, got %d", len(tt.e.layers))
+	}
+	if tt.e.n(tt.e.layers[0].root).first == 0 {
+		t.Fatal("children were removed immediately while root panel was still exiting")
+	}
+	tt.Advance(time.Second)
+	if len(tt.e.layers) != 0 {
+		t.Fatalf("ghost layer leaked after exit: %d", len(tt.e.layers))
+	}
+}
+
+func TestExitingDialogAndPanelBothAnimateOut(t *testing.T) {
+	open := NewSignal(true)
+	tt := NewTester(func() {
+		DialogBase(open, func(back, panel Element) {
+			back.Style(style.Background(style.RGBA(0, 0, 0, 0.3)), Animate(slowLinear), style.Enter(style.Opacity(0)), style.Exit(style.Opacity(0)))
+			panel.Style(style.Width(100), style.Height(60), style.Background(style.RGB(255, 255, 255)),
+				Animate(&Transition{Animation: Animation{Duration: 400 * time.Millisecond, Ease: Linear}}),
+				style.Enter(style.Opacity(0)), style.Exit(style.Opacity(0), style.Scale(0.95)))
+			Text("Dialog text")
+		})
+	}, 200, 200)
+	tt.Advance(2 * time.Second)
+	open.Set(false)
+	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
+	if len(tt.e.layers) != 1 || !tt.e.layers[0].ghost {
+		t.Fatalf("expected ghost dialog layer while exiting, got %d", len(tt.e.layers))
+	}
+	if panel := tt.e.n(tt.e.layers[0].root).first; panel == 0 || tt.e.n(panel).first == 0 {
+		t.Fatal("dialog panel or its text vanished immediately on close")
+	}
+	tt.Advance(1500 * time.Millisecond)
+	if len(tt.e.layers) != 0 {
+		t.Fatalf("dialog ghost layer leaked: %d", len(tt.e.layers))
+	}
+}
+
+// A popover in a dialog lets the press that dismisses it through, to a
+// button or to the backdrop, which closes the dialog too; with
+// SwallowOutside it takes it, and only the popover closes.
+func TestPopoverSwallowOutsideKeepsModalOpen(t *testing.T) {
+	for _, swallow := range []bool{false, true} {
+		modalOpen, popOpen := NewSignal(true), NewSignal(false)
+		otherClicks := 0
+		tt := NewTester(func() {
+			DialogBase(modalOpen, func(back, panel Element) {
+				panel.Style(style.Width(260), style.Height(140), style.Padding(12), style.Gap(8), style.Background(style.RGB(255, 255, 255)))
+				Row().Style(style.Gap(40)).Children(func() {
+					trigger := Button("Rotate").OnClick(func() { popOpen.Set(true) })
+					Button("Other").OnClick(func() { otherClicks++ })
+					PopoverBase(trigger, popOpen, func(p Element) {
+						p.Style(style.Width(80), style.Height(40), style.Background(style.RGB(240, 240, 240)))
+						Text("Confirm?")
+					}, Placement{Side: SideBottom, Offset: 4, SwallowOutside: swallow})
+				})
+			})
+		}, 400, 300)
+		if err := tt.Click("Rotate"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if !popOpen.Peek() {
+			t.Fatal("popover did not open")
+		}
+		if err := tt.Click("Other"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if want := map[bool]int{false: 1, true: 0}[swallow]; popOpen.Peek() || !modalOpen.Peek() || otherClicks != want {
+			t.Fatalf("swallow %v, after clicking Other: pop=%v modal=%v otherClicks=%d, want %d", swallow, popOpen.Peek(), modalOpen.Peek(), otherClicks, want)
+		}
+		if err := tt.Click("Rotate"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		tt.ClickAt(Point{5, 5})
+		tt.Frame()
+		if popOpen.Peek() || modalOpen.Peek() != swallow {
+			t.Fatalf("swallow %v, after clicking the backdrop: pop=%v modal=%v", swallow, popOpen.Peek(), modalOpen.Peek())
+		}
+	}
+}

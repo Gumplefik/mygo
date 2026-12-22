@@ -47,6 +47,25 @@ lines are compared with their final newlines, marking a missing final newline
 with `"No newline at end of file"`. An `Editable` diff keeps the trailing
 empty line after the final newline so typing can append lines.
 
+## Comparing whitespace
+
+Set `IgnoreWhitespace: true` to review a re-indented block with only its
+other changes marked. It ignores ASCII whitespace within each line when
+matching lines, so whitespace-only edits are treated as unchanged in the
+view, `Hunks()`, and `Stats()`. The view still displays the original text
+of each side wherever those lines are visible, and the highlights within
+changed lines leave out whitespace around the words changed. Added or
+removed lines and the read-only viewer's missing-final-newline marker are
+still compared.
+
+Whitespace can change program behavior in indentation-sensitive languages or
+inside strings. Keep the default exact comparison available to reviewers.
+To switch a mounted view, set `diff.IgnoreWhitespace` and call `diff.Refresh()`.
+Revert and Keep copy the original lines of the displayed hunk, including
+their whitespace. A partial `SetPatch` view follows its supplied changes.
+With complete files from `SetPatchFiles`, switching the option compares the
+buffers again.
+
 ## Layout
 
 - `Layout`: `editor.DiffSplit` (old left, new right, scrolling together) or
@@ -77,18 +96,23 @@ empty line after the final newline so typing can append lines.
 - `ContextLines`: unchanged lines kept around changes (3 when 0; negative for
   none). Collapsed runs show separators expanding `ExpansionLines` (100 when
   0) per click, or all with Shift. `ExpandUnchanged`, `ExpandAll()`, and
-  `CollapseAll()` control collapsing.
+  `CollapseAll()` control collapsing, and `Expanded()` reports whether lines
+  are shown that `CollapseAll()` would collapse. Expanding keeps
+  the first line in view where it is: lines expanded above it, as those
+  before the first change, come in above the view.
 - `Wrap` wraps long lines while keeping paired rows aligned; `FitContent`
   sizes the viewer to all its lines for embedding inside a scroll view.
 - `ScrollPastEnd`, `KeepScrollbars`, `NoScrollbars`, `Font`, `LineHeight`,
-  `TabSize`, `Theme`, `Bindings`, and `MultiCursorModifier` match
-  [Code editor](code-editor.md#options).
+  `TabSize`, `BracketColors`, `Theme`, `Bindings`, and `MultiCursorModifier`
+  match [Code editor](code-editor.md#options).
 
 ## Editing and review
 
 With `Editable: true`, the new side edits like a code editor while the diff
-updates on every keystroke. Cmd+F8 / Shift+Cmd+F8 (Alt+F5 / Shift+Alt+F5 off
-macOS) jump between changes, as does `GoToHunk`.
+updates on every keystroke. `EditableOriginal: true` makes the old side of a
+split view editable too, for a tool that compares two texts the user types in;
+a unified view keeps the old lines read-only. Cmd+F8 / Shift+Cmd+F8 (Alt+F5 /
+Shift+Alt+F5 off macOS) jump between changes, as does `GoToHunk`.
 
 - `HunkActions: true` shows Revert and Keep buttons on the hovered or active
   hunk (`Revert(i)` restores old lines in `New`; `Accept(i)` copies new lines
@@ -110,6 +134,12 @@ macOS) jump between changes, as does `GoToHunk`.
   conflict marker. They take no room of their own and follow the line as
   the sides scroll, edit and rewrap; a line in a collapsed run has none.
   A unified view shows the old side's on its rows too.
+- `Flagged` marks lines of a side (`DiffFlag`: `Side`, `First`, `Last`) in
+  the warning color, with a `!` sign in `DiffClassic`, as the lines of a
+  merge conflict. A unified view marks the old side's on its rows too.
+- `NoCaretFind` opens the find bar without the word at the caret: only a
+  selection seeds its query. `BarOpen()` reports whether a find or go-to-line
+  bar shows over the view.
 - `OnGutterButton` shows a `+` button on the hovered line's gutter and calls
   the callback with its `DiffLineRange`.
 - `Annotations` and `RenderAnnotation` reserve room under lines for review
@@ -293,9 +323,9 @@ lines `ui.RoleText`. Separators and hunk action buttons are labeled in the
 window's language:
 
 ```go
-for _, a := range tt.Access().Nodes {
+for _, a := range tt.AccessAll() {
 	if a.Role == ui.RoleInsertion {
-		fmt.Println("added:", a.Description, a.Label)
+		fmt.Println("added:", a.Description, a.Name)
 	}
 }
 ```

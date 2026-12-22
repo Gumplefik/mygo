@@ -52,6 +52,36 @@ if buf.Modified() {
 
 偏移量以 UTF-8 字节计，`Pos` 是从 0 开始的行号和字节列号：`Pos` 和 `Offset` 在两者之间转换，`Line`、`Slice` 和 `String` 读取文本。`Set` 以可撤销的编辑替换文本，`Reset` 替换文本而不留历史。
 
+连续输入算作一步撤销，直到插入符移动或停顿 300 毫秒；应用自己结束一段输入时（例如保存时），用 `EndGroup` 结束这一步。`EditJoined` 把编辑并入上一次编辑所在的那一步，撤销时随它一起撤回，例如在开始标签中输入时同步重命名结束标签；若撤销、重做、`EndGroup`、`Reset` 或用户移动插入符已结束那一步，这些编辑自成一步。保存一个 `Snapshot` 时若输入仍在继续，保存完成后把它传给 `MarkSavedAt`，此后输入的文本会让缓冲区保持已修改：
+
+```go
+s := buf.Snapshot()
+go func() {
+	if err := save(s); err == nil {
+		win.Update(func() { buf.MarkSavedAt(s) })
+	}
+}()
+```
+
+`OnEdit` 按顺序把文本的每个版本告诉一个函数，正如与语言服务器保持同步所需：编辑前后的文本，以及被替换的范围，无论编辑来自何处（编辑器、撤销、`Reset` 或 `EditRemote`）。函数在编辑之后得到通知，每次只有一个调用：由做出编辑的 goroutine 在编辑方法返回前通知，编辑器的编辑则在做出它的命令或输入完成后通知。若另一个 goroutine 已在通知缓冲区的函数，则由那个 goroutine 在编辑做出后立即通知：可能在编辑方法返回之前或之后，也可能在编辑器同一命令的两次编辑之间。函数可以编辑缓冲区，并在返回后得知自己的编辑：
+
+```go
+off := buf.OnEdit(func(old, new editor.Snapshot, changes []editor.Change) {
+	server.DidChange(new.Version(), changes, new)
+})
+defer off()
+```
+
+每个撤销步骤都有一个名称，供“编辑”菜单显示“撤销键入”，如同 NSUndoManager 的操作名称：`UndoName` 和 `RedoName` 返回它，没有名称的步骤返回 ""。编辑器用窗口的语言为它自己做出的步骤命名（键入、粘贴、剪切、移动行、缩进、替换、补全……）。应用用 `NameStep` 为自己的步骤命名，在 `Transact` 中或在 `Edit` 之后调用：
+
+```go
+buf.Transact(func() {
+	buf.NameStep("Rename Symbol")
+	buf.Edit(edits...)
+})
+undo.SetLabel("Undo " + buf.UndoName())
+```
+
 `EditRemote` 在撤销历史之外应用在别处做出的编辑（例如来自另一台设备或一次合并）。撤销和重做继续作用于缓冲区自己在这些编辑之上的步骤：
 
 ```go
@@ -158,6 +188,7 @@ st.OnInput = func(ev editor.InputEvent) bool {
 - `NoScrollbarCarets` 隐藏垂直滚动条上的光标位置标记，保留滚动条滑块及更改、搜索和诊断标记。
 - `Font`（`editor.Font`）和 `LineHeight`（默认是 13 DIP 的等宽字体，1.5 倍行高）。
 - `CursorShape`（`CursorBar`、`CursorBlock`、`CursorUnderline`、`CursorNone`）。
+- `SmoothCaret` 让获得焦点的光标在按键移动到附近位置时平滑过渡。编辑、拖动选区、滚动跳转或系统开启减少动态效果时，光标立即定位。
 - `DiffBase`（`*editor.Buffer`）在行号栏中显示新增、修改和删除的标记（Cmd+F8 跳到下一处更改，Cmd+Alt+Z 还原更改）。
 - `ChangeColumn` 在 `DiffBase` 尚未设置时也保留标记所在的那一列，这样文件打开后才读到基准时，文字不会移动。
 - `ContextMenu func(m *ui.Menu)` 向上下文菜单追加自定义项。
@@ -166,7 +197,46 @@ st.OnInput = func(ev editor.InputEvent) bool {
 
 `LanguageFor`、`LanguageForText`（检查 shebang）、`LanguageNamed` 和 `Languages` 来自 `ui/syntax` 包（由 `ui/editor` 重新导出）。内置了 35 种以上的语言，包括 Go、JavaScript、TypeScript、JSON、Python、Rust、C、C++、Java、Kotlin、Scala、Swift、Dart、C#、shell、YAML、TOML、SQL、R、Ruby、Lua、PHP、CSS、HTML、ERB、Svelte、XML、Markdown、diff、Dockerfile、Makefile、Protobuf、GraphQL、Zig、Nix、Jinja 和 HCL。
 
-用 `editor.TokenizerFunc` 定义自定义语言：
+### 自定义语言
+
+用注释、字符串、单词和运算符描述你自己的语言，`editor.NewLexer` 就会生成它的分词器，大多数内置语言用的也是这个分词器：
+
+```go
+tokenizer, err := editor.NewLexer(editor.LexerRules{
+	LineComments:  []string{"--"},
+	BlockComments: [][2]string{{"--[[", "]]"}},
+	Strings: []editor.StringRule{
+		{Open: "[[", Close: "]]", Multiline: true},
+		{Open: `"`, Close: `"`, Escape: '\\'},
+		{Open: "'", Close: "'", Escape: '\\'},
+	},
+	Words: map[string]editor.TokenKind{
+		"function": editor.TokenKeyword,
+		"local":    editor.TokenKeyword,
+		"end":      editor.TokenKeyword,
+		"nil":      editor.TokenConstant,
+	},
+	Calls:     true, // name( is a function
+	Operators: "+-*/%^#=<>~:",
+})
+if err != nil {
+	return err
+}
+lang := &editor.Language{
+	Name:           "Lua",
+	Extensions:     []string{".lua"},
+	LineComment:    "--",
+	Brackets:       []editor.BracketPair{{Open: "(", Close: ")"}, {Open: "{", Close: "}"}},
+	IncreaseIndent: regexp.MustCompile(`\b(then|do|else|function\b.*\))\s*$`),
+	DecreaseIndent: regexp.MustCompile(`^\s*(end|else|elseif|until)\b`),
+	Tokenizer:      tokenizer,
+}
+st.Buffer.SetLanguage(lang)
+```
+
+`LexerRules` 还支持插值、字符串前缀、嵌套注释、注解和不区分大小写的关键字。这些规则是普通数据，因此应用可以用自己的格式从用户添加的文件中读取它们：遇到无法遵循的规则，`NewLexer` 会返回错误。`LanguageFor` 和 `Languages` 只认识内置语言，所以请先用你自己的语言匹配文件。只有当应用查找内置语言，或显示补丁或 Markdown 时，内置语言才会链接进应用。
+
+对于规则无法描述的语言，用 `editor.TokenizerFunc` 编写分词器：
 
 ```go
 lang := &editor.Language{

@@ -56,6 +56,7 @@ var kinds = map[string]kind{
 	"overflow": enumKind("OverflowMode"),
 	"cursor":   enumKind("CursorShape"),
 	"line":     enumKind("LineStyle"),
+	"trim":     enumKind("TextTrim"),
 	"weight": {typ: "Weight", words: true, constraint: "WeightValue", consts: map[string]string{"int": "Weight(x)"},
 		enc: "a = uint64(int64(v))", dec: "Weight(int64(a))", unset: "v == 0"},
 	"tracks": {typ: "TrackList", constraint: "TracksValue", enc: "p = unsafe.Pointer(v.l)", dec: "TrackList{(*trackListData)(p)}", unset: "v.l == nil"},
@@ -135,10 +136,16 @@ s.Width(0) is no width at all.`},
 	{"Height", "Height", "len", `sizes the element's height, as Width its width.`},
 	{"MinWidth", "MinWidth", "len", `bounds the element's width from below. In a row, an element shrinks
 no further than the Width it sets or its widest word, or its MinWidth
-when set (CSS's min-width: auto).`},
-	{"MinHeight", "MinHeight", "len", `bounds the element's height from below.`},
-	{"MaxWidth", "MaxWidth", "len", `bounds the element's width from above.`},
-	{"MaxHeight", "MaxHeight", "len", `bounds the element's height from above.`},
+when set (CSS's min-width: auto). In a parent that scrolls sideways,
+a percentage is of what the parent shows: s.MinWidth(s.Fill) makes
+the element at least as wide as the scrollport, and wider as its
+content needs, as CSS's min-width: 100%.`},
+	{"MinHeight", "MinHeight", "len", `bounds the element's height from below. In a parent that scrolls
+down, a percentage is of what the parent shows, as MinWidth's.`},
+	{"MaxWidth", "MaxWidth", "len", `bounds the element's width from above. In a parent that scrolls
+sideways, a percentage is of what the parent shows, as MinWidth's.`},
+	{"MaxHeight", "MaxHeight", "len", `bounds the element's height from above. In a parent that scrolls
+down, a percentage is of what the parent shows, as MinHeight's.`},
 	{"Gap", "Gap", "num", `is the room between the children: along the direction, between the
 lines of a Wrap, and between the columns and the rows of a grid.`},
 	{"GapX", "GapX", "num", `is the room between the children horizontally, over Gap: a row's
@@ -315,7 +322,7 @@ the caret, as a field drawing its own does.`},
 
 // custom are the attributes of one value written by statements of their
 // own (prop.decode, prop.eval): the sides of edges, the parts of a pose,
-// the opacity, the underlines and BreakAll.
+// the opacity, the underlines, BreakAll and TextBoxTrim.
 var custom = []customProp{
 	{prop: prop{fn: "PaddingX", unit: "PaddingLeft", kind: "num", doc: `is the padding on the left and the right, the other sides staying.`},
 		decode: "a, _, _ := sa.Words(x)\nputSide(d, &paddingX, f32(a))", eval: "a, _, p := sa.Words(x)\nputSide(d, &paddingX, readNumber(a, p))"},
@@ -349,6 +356,22 @@ var custom = []customProp{
 		decode: "a, _, _ := sa.Words(x)\nputSide(d, &marginStart, f32(a))", eval: "a, _, p := sa.Words(x)\nputSide(d, &marginStart, readNumber(a, p))"},
 	{prop: prop{fn: "MarginEnd", unit: "MarginRight", kind: "num", doc: `is the margin where lines end, as PaddingStart.`},
 		decode: "a, _, _ := sa.Words(x)\nputSide(d, &marginEnd, f32(a))", eval: "a, _, p := sa.Words(x)\nputSide(d, &marginEnd, readNumber(a, p))"},
+	{prop: prop{fn: "HitSlopX", unit: "HitSlopLeft", kind: "num", doc: `is the hit slop on the left and the right, the other sides staying.`},
+		decode: "a, _, _ := sa.Words(x)\nputSide(d, &hitslopX, f32(a))", eval: "a, _, p := sa.Words(x)\nputSide(d, &hitslopX, readNumber(a, p))"},
+	{prop: prop{fn: "HitSlopY", unit: "HitSlopTop", kind: "num", doc: `is the hit slop on the top and the bottom, the other sides staying.`},
+		decode: "a, _, _ := sa.Words(x)\nputSide(d, &hitslopY, f32(a))", eval: "a, _, p := sa.Words(x)\nputSide(d, &hitslopY, readNumber(a, p))"},
+	{prop: prop{fn: "HitSlopTop", unit: "HitSlopTop", kind: "num", doc: `is the hit slop on the top, the other sides staying.`},
+		decode: "a, _, _ := sa.Words(x)\nputSide(d, &hitslopTop, f32(a))", eval: "a, _, p := sa.Words(x)\nputSide(d, &hitslopTop, readNumber(a, p))"},
+	{prop: prop{fn: "HitSlopRight", unit: "HitSlopRight", kind: "num", doc: `is the hit slop on the right, the other sides staying.`},
+		decode: "a, _, _ := sa.Words(x)\nputSide(d, &hitslopRight, f32(a))", eval: "a, _, p := sa.Words(x)\nputSide(d, &hitslopRight, readNumber(a, p))"},
+	{prop: prop{fn: "HitSlopBottom", unit: "HitSlopBottom", kind: "num", doc: `is the hit slop on the bottom, the other sides staying.`},
+		decode: "a, _, _ := sa.Words(x)\nputSide(d, &hitslopBottom, f32(a))", eval: "a, _, p := sa.Words(x)\nputSide(d, &hitslopBottom, readNumber(a, p))"},
+	{prop: prop{fn: "HitSlopLeft", unit: "HitSlopLeft", kind: "num", doc: `is the hit slop on the left, the other sides staying.`},
+		decode: "a, _, _ := sa.Words(x)\nputSide(d, &hitslopLeft, f32(a))", eval: "a, _, p := sa.Words(x)\nputSide(d, &hitslopLeft, readNumber(a, p))"},
+	{prop: prop{fn: "HitSlopStart", unit: "HitSlopLeft", kind: "num", doc: `is the hit slop where lines start, as PaddingStart.`},
+		decode: "a, _, _ := sa.Words(x)\nputSide(d, &hitslopStart, f32(a))", eval: "a, _, p := sa.Words(x)\nputSide(d, &hitslopStart, readNumber(a, p))"},
+	{prop: prop{fn: "HitSlopEnd", unit: "HitSlopRight", kind: "num", doc: `is the hit slop where lines end, as PaddingStart.`},
+		decode: "a, _, _ := sa.Words(x)\nputSide(d, &hitslopEnd, f32(a))", eval: "a, _, p := sa.Words(x)\nputSide(d, &hitslopEnd, readNumber(a, p))"},
 	{prop: prop{fn: "Opacity", unit: "Opacity", kind: "num", doc: `fades the element and what is inside it as one group, from 0 (not shown) to 1 (opaque, the default), as CSS's opacity does: what overlaps inside it, children or its own background, renders into a layer drawn at the opacity, rather than each faded through the others. An animated value fades it at paint, with no binding: ui.LiveOpacity.`},
 		decode: "a, _, _ := sa.Words(x)\nsa.Put(d, sa.OffOpacity, sa.UOpacity, Frac(f32(a)))", eval: "a, _, p := sa.Words(x)\nsa.Put(d, sa.OffOpacity, sa.UOpacity, Frac(readNumber(a, p)))"},
 	{prop: prop{fn: "X", unit: "PoseX", kind: "num", doc: `moves the element v DIPs right where it paints (Pose), the pose's other parts staying.`},
@@ -383,6 +406,14 @@ the spaces ending a line hang, and selecting or copying the text gives
 it as it is. NoWrap wins over it. The text inside the element takes it,
 unless it sets its own.`},
 		decode: "a, _, _ := sa.Words(x)\nputBreakAll(d, a != 0)", eval: "a, _, p := sa.Words(x)\nputBreakAll(d, sa.Read[bool](sa.Src(a), p))"},
+	{prop: prop{fn: "TextBoxTrim", unit: "TextBoxTrim", kind: "trim", doc: `trims the top of the element's text's first line, the bottom of its
+last, or both (TrimStart, TrimEnd, TrimBoth) to the edges of its fonts
+that TextBoxEdge gives, as CSS's text-box-trim: s.TextBoxEdge(s.EdgeCap,
+s.EdgeAlphabetic) from the top of its capitals to its baseline, so that
+the element's padding is the room around them, whatever the font. The
+lines move up with the first, and their ink may reach past the box. Text
+inputs don't trim theirs. It is not inherited.`},
+		decode: "a, _, _ := sa.Words(x)\nputTextBoxTrim(d, TextTrim(a))", eval: "a, _, p := sa.Words(x)\nputTextBoxTrim(d, sa.Read[TextTrim](sa.Src(a), p))"},
 }
 
 func main() {
@@ -400,7 +431,7 @@ import (
 
 `)
 	seen := map[string]bool{}
-	for _, name := range []string{"len", "offset", "num", "int16", "int", "bool", "color", "string", "align", "axis", "gridflow", "position", "overflow", "cursor", "line", "weight", "tracks", "inset"} {
+	for _, name := range []string{"len", "offset", "num", "int16", "int", "bool", "color", "string", "align", "axis", "gridflow", "position", "overflow", "cursor", "line", "trim", "weight", "tracks", "inset"} {
 		k := kinds[name]
 		if !seen[k.constraint] {
 			seen[k.constraint] = true

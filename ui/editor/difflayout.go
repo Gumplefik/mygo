@@ -2,8 +2,10 @@ package editor
 
 import (
 	"math"
+	"math/bits"
 	"slices"
-	"sort"
+	"strings"
+	"unsafe"
 
 	"github.com/egoist/mygo/internal/rope"
 )
@@ -54,19 +56,30 @@ func (d *DiffState) prepare() {
 	viewB := &edB.view
 	key := diffPrepared{version: d.model.version, expandV: d.expandV, layout: d.Layout, context: d.context(), anns: annotationsKey(d.Annotations),
 		wrapsA: viewA.heights.wraps.version, wrapsB: viewB.heights.wraps.version, lh: viewB.lineHeight, wrap: d.Wrap,
-		expAll: d.ExpandUnchanged, inline: d.Inline, nOld: viewA.text.LineCount(), nNew: viewB.text.LineCount(), editable: d.Editable,
+		expAll: d.ExpandUnchanged, inline: d.Inline, nOld: viewA.text.LineCount(), nNew: viewB.text.LineCount(), editable: d.editable(),
 		unaligned: d.unaligned()}
 	if d.prepared == key {
 		return
 	}
 	// Measure the wraps of the lines of the hunks, which spacers align.
-	if d.Wrap {
+	if !d.Wrap {
+		d.wrapBounds = [2]diffWrapBounds{}
+	} else {
+		// Store only changed lines, in hunk order. A new model version
+		// can move the hunks even when this side of the diff is unchanged.
+		var na, nb int
+		for _, h := range d.model.hunks {
+			na += h.A1 - h.A0
+			nb += h.B1 - h.B0
+		}
+		a := d.wrapBounds[0].scratch(viewA, na, d.model.version)
+		b := d.wrapBounds[1].scratch(viewB, nb, d.model.version)
 		for _, h := range d.model.hunks {
 			for i := h.A0; i < h.A1; i++ {
-				viewA.wrapLineNow(i)
+				viewA.wrapLineNow(i, &a)
 			}
 			for i := h.B0; i < h.B1; i++ {
-				viewB.wrapLineNow(i)
+				viewB.wrapLineNow(i, &b)
 			}
 		}
 		key.wrapsA, key.wrapsB = viewA.heights.wraps.version, viewB.heights.wraps.version
@@ -76,36 +89,48 @@ func (d *DiffState) prepare() {
 	gaps := d.gaps(nA, nB)
 	d.gapList = gaps
 	lh := viewB.lineHeight
-	var hideA, hideB []lineSpan
-	var blkA, blkB []block
+	hideA, hideB := d.prepHide[0][:0], d.prepHide[1][:0]
+	sepA, sepB := d.prepSep[0][:0], d.prepSep[1][:0]
+	blkA, blkB := d.prepBlks[0][:0], d.prepBlks[1][:0]
 	// Blocks below a line that go after its annotations, as the separator
 	// of the lines after the last change.
-	var lateA, lateB []block
+	lateA, lateB := d.prepLate[0][:0], d.prepLate[1][:0]
+	defer func() {
+		d.prepHide[0], d.prepHide[1] = hideA[:0], hideB[:0]
+		clear(sepA)
+		clear(sepB)
+		clear(blkA)
+		clear(blkB)
+		clear(lateA)
+		clear(lateB)
+		clear(d.prepMerged[0])
+		clear(d.prepMerged[1])
+		d.prepSep[0], d.prepSep[1] = sepA[:0], sepB[:0]
+		d.prepBlks[0], d.prepBlks[1] = blkA[:0], blkB[:0]
+		d.prepLate[0], d.prepLate[1] = lateA[:0], lateB[:0]
+		d.prepMerged[0], d.prepMerged[1] = d.prepMerged[0][:0], d.prepMerged[1][:0]
+	}()
 	for gi, g := range gaps {
 		if g.hidden <= 0 {
 			continue
 		}
 		hideA = append(hideA, lineSpan{g.hideA, g.hideA + g.hidden - 1})
 		hideB = append(hideB, lineSpan{g.hideB, g.hideB + g.hidden - 1})
-		sep := func(n, from, total int) block {
-			b := block{kind: blockSeparator, height: diffSeparatorHeight, from: from, to: from + g.hidden, hunk: gi, id: g.a}
-			if from+g.hidden < total {
-				b.line = from + g.hidden
-			} else {
-				b.line, b.below = max(0, from-1), true
-			}
-			return b
+		bA := block{kind: blockSeparator, height: diffSeparatorHeight, from: g.hideA, to: g.hideA + g.hidden, hunk: gi, idNum: g.a}
+		if g.hideA+g.hidden < nA {
+			bA.line = g.hideA + g.hidden
+			sepA = append(sepA, bA)
+		} else {
+			bA.line, bA.below = max(0, g.hideA-1), true
+			lateA = append(lateA, bA)
 		}
-		for _, side := range []struct {
-			blks, late *[]block
-			from, n    int
-		}{{&blkA, &lateA, g.hideA, nA}, {&blkB, &lateB, g.hideB, nB}} {
-			b := sep(gi, side.from, side.n)
-			if b.below {
-				*side.late = append(*side.late, b)
-			} else {
-				*side.blks = append(*side.blks, b)
-			}
+		bB := block{kind: blockSeparator, height: diffSeparatorHeight, from: g.hideB, to: g.hideB + g.hidden, hunk: gi, idNum: g.a}
+		if g.hideB+g.hidden < nB {
+			bB.line = g.hideB + g.hidden
+			sepB = append(sepB, bB)
+		} else {
+			bB.line, bB.below = max(0, g.hideB-1), true
+			lateB = append(lateB, bB)
 		}
 	}
 	// With connectors, the side of a file added or deleted keeps its one
@@ -131,13 +156,16 @@ func (d *DiffState) prepare() {
 			*blks = append(*blks, b)
 		}
 		for k, h := range pt.headers {
-			header(&blkA, &lateA, pt.oldStarts[k], viewA.text.LineCount(), k, h)
-			header(&blkB, &lateB, pt.newStarts[k], viewB.text.LineCount(), k, h)
+			header(&sepA, &lateA, pt.oldStarts[k], viewA.text.LineCount(), k, h)
+			header(&sepB, &lateB, pt.newStarts[k], viewB.text.LineCount(), k, h)
 		}
 	}
-	anns := [2]map[int]float32{{}, {}}
-	for _, a := range d.Annotations {
-		anns[a.Side][a.Line] += a.Height
+	var anns [2]map[int]float32
+	if len(d.Annotations) > 0 {
+		anns = [2]map[int]float32{{}, {}}
+		for _, a := range d.Annotations {
+			anns[a.Side][a.Line] += a.Height
+		}
 	}
 	rowsOf := func(v *view, line int) float32 { return float32(v.heights.wraps.rows(line)) * lh }
 	if unified {
@@ -171,9 +199,10 @@ func (d *DiffState) prepare() {
 			}
 		}
 		for line, height := range anns[DiffNew] {
-			blkB = append(blkB, block{kind: blockAnnotation, line: line, below: true, height: height, id: line})
+			blkB = append(blkB, block{kind: blockAnnotation, line: line, below: true, height: height, idNum: line})
 		}
-		d.setSide(1, hideB, sticky(append(blkB, lateB...)))
+		d.prepMerged[1] = mergeSideBlocks(d.prepMerged[1][:0], sepB, blkB, lateB)
+		d.setSide(1, hideB, sticky(d.prepMerged[1]))
 		return
 	}
 	// Side by side: walk the rows of each hunk, the shorter side's lines
@@ -193,38 +222,51 @@ func (d *DiffState) prepare() {
 			*s.blks = append(*s.blks, block{kind: blockSpacer, line: line, below: true, height: extra})
 		}
 	}
-	// Sides as wide as each other wrap an unchanged line alike; sides
-	// the line between them made unlike (SplitPercent) wrap it in as many
-	// rows as their widths take, and the side with fewer leaves the room
-	// of the others under it, as under an annotation. Collapsed lines
-	// take no room on either side.
-	alignRows := d.Wrap && viewA.wrapWidth != viewB.wrapWidth
-	hidden := func(line int) bool {
-		i := sort.Search(len(hideA), func(i int) bool { return hideA[i].to >= line })
-		return i < len(hideA) && hideA[i].from <= line
-	}
+	// Sides as wide as each other wrap an identical unchanged line alike;
+	// sides the line between them made unlike (SplitPercent), or unchanged
+	// lines differing in whitespace (IgnoreWhitespace), can wrap to
+	// different numbers of rows, and the side with fewer leaves the room
+	// of the others under it, as under an annotation. Collapsed lines take
+	// no room on either side.
+	alignRows := d.Wrap && (viewA.wrapWidth != viewB.wrapWidth || d.model.ignoreWhitespace)
+	hasAnns := len(d.Annotations) > 0
+	hideIdx := 0
 	prevA, prevB := 0, 0
 	unchanged := func(a0, b0, n int) {
+		if !alignRows && !hasAnns {
+			return
+		}
 		// Annotations on unchanged lines leave room on the other side,
 		// those of collapsed lines none: they go with their lines.
-		for i := range n {
-			ha, hb := sides[0].ann[a0+i], sides[1].ann[b0+i]
-			var ra, rb float32
-			if alignRows && !hidden(a0+i) {
-				ra, rb = rowsOf(viewA, a0+i), rowsOf(viewB, b0+i)
+		for i := 0; i < n; {
+			lineA := a0 + i
+			for hideIdx < len(hideA) && hideA[hideIdx].to < lineA {
+				hideIdx++
 			}
-			if ha == 0 && hb == 0 && ra == rb || hidden(a0+i) {
+			if hideIdx < len(hideA) && hideA[hideIdx].from <= lineA {
+				i = hideA[hideIdx].to + 1 - a0
 				continue
 			}
-			hmax := max(ra+ha, rb+hb)
-			if ha > 0 {
-				*sides[0].blks = append(*sides[0].blks, block{kind: blockAnnotation, line: a0 + i, below: true, height: ha, id: a0 + i})
+			var ha, hb float32
+			if hasAnns {
+				ha, hb = sides[0].ann[lineA], sides[1].ann[b0+i]
 			}
-			if hb > 0 {
-				*sides[1].blks = append(*sides[1].blks, block{kind: blockAnnotation, line: b0 + i, below: true, height: hb, id: b0 + i})
+			var ra, rb float32
+			if alignRows {
+				ra, rb = rowsOf(viewA, lineA), rowsOf(viewB, b0+i)
 			}
-			emitAnn(sides[0], a0+i, hmax-ra-ha)
-			emitAnn(sides[1], b0+i, hmax-rb-hb)
+			if ha != 0 || hb != 0 || ra != rb {
+				hmax := max(ra+ha, rb+hb)
+				if ha > 0 {
+					*sides[0].blks = append(*sides[0].blks, block{kind: blockAnnotation, line: lineA, below: true, height: ha, idNum: lineA})
+				}
+				if hb > 0 {
+					*sides[1].blks = append(*sides[1].blks, block{kind: blockAnnotation, line: b0 + i, below: true, height: hb, idNum: b0 + i})
+				}
+				emitAnn(sides[0], lineA, hmax-ra-ha)
+				emitAnn(sides[1], b0+i, hmax-rb-hb)
+			}
+			i++
 		}
 	}
 	for hi, h := range d.model.hunks {
@@ -235,10 +277,12 @@ func (d *DiffState) prepare() {
 			// Each side keeps its own lines and the room of their
 			// annotations, with no filler across from the other's: the
 			// band between the sides joins them (paintBridge).
-			for s, n0 := range [2]int{h.A0, h.B0} {
-				for i := range [2]int{nA, nB}[s] {
-					if a := sides[s].ann[n0+i]; a > 0 {
-						*sides[s].blks = append(*sides[s].blks, block{kind: blockAnnotation, line: n0 + i, below: true, height: a, id: n0 + i})
+			if hasAnns {
+				for s, n0 := range [2]int{h.A0, h.B0} {
+					for i := range [2]int{nA, nB}[s] {
+						if a := sides[s].ann[n0+i]; a > 0 {
+							*sides[s].blks = append(*sides[s].blks, block{kind: blockAnnotation, line: n0 + i, below: true, height: a, idNum: n0 + i})
+						}
 					}
 				}
 			}
@@ -266,6 +310,19 @@ func (d *DiffState) prepare() {
 		var filler [2]float32
 		var lastLine [2]int
 		lastLine[0], lastLine[1] = -1, -1
+
+		// A pure insertion or deletion without annotations needs just one
+		// spacer on the empty side. Sum in row order to preserve rounding.
+		if d.Wrap && (nA == 0 || nB == 0) && len(d.Annotations) == 0 {
+			side, first := 0, h.A0
+			if nA == 0 {
+				side, first = 1, h.B0
+			}
+			for i := range rows {
+				filler[1-side] += rowsOf(sides[side].v, first+i)
+			}
+			rows = 0
+		}
 		for r := range rows {
 			var hs [2]float32
 			var ls [2]int
@@ -287,7 +344,7 @@ func (d *DiffState) prepare() {
 					filler[s] = 0
 				}
 				if a := sd.ann[ls[s]]; a > 0 {
-					*sd.blks = append(*sd.blks, block{kind: blockAnnotation, line: ls[s], below: true, height: a, id: ls[s]})
+					*sd.blks = append(*sd.blks, block{kind: blockAnnotation, line: ls[s], below: true, height: a, idNum: ls[s]})
 				}
 				emitAnn(sd, ls[s], hmax-hs[s])
 				lastLine[s] = ls[s]
@@ -319,8 +376,41 @@ func (d *DiffState) prepare() {
 		}
 	}
 	unchanged(prevA, prevB, min(sides[0].n-prevA, sides[1].n-prevB))
-	d.setSide(0, hideA, sticky(append(blkA, lateA...)))
-	d.setSide(1, hideB, sticky(append(blkB, lateB...)))
+	d.prepMerged[0] = mergeSideBlocks(d.prepMerged[0][:0], sepA, blkA, lateA)
+	d.prepMerged[1] = mergeSideBlocks(d.prepMerged[1][:0], sepB, blkB, lateB)
+	d.setSide(0, hideA, sticky(d.prepMerged[0]))
+	d.setSide(1, hideB, sticky(d.prepMerged[1]))
+}
+
+// mergeSideBlocks combines separators/headers (sep), hunk/annotation blocks
+// (blk), and trailing blocks (late) in stable position order. When sep and
+// blk are each already sorted (the common path), it merges them in one
+// linear pass instead of O(n log n) sorting.
+func mergeSideBlocks(dst, sep, blk, late []block) []block {
+	total := len(sep) + len(blk) + len(late)
+	if total == 0 {
+		return dst
+	}
+	dst = slices.Grow(dst, total)
+	if len(sep) > 0 && len(blk) > 0 && blocksSorted(sep) && blocksSorted(blk) {
+		i, j := 0, 0
+		for i < len(sep) && j < len(blk) {
+			if compareBlockPosition(sep[i], blk[j]) <= 0 {
+				dst = append(dst, sep[i])
+				i++
+			} else {
+				dst = append(dst, blk[j])
+				j++
+			}
+		}
+		dst = append(dst, sep[i:]...)
+		dst = append(dst, blk[j:]...)
+	} else {
+		dst = append(dst, sep...)
+		dst = append(dst, blk...)
+	}
+	dst = append(dst, late...)
+	return dst
 }
 
 // sticky keeps the blocks that stand for lines, as separators, deleted
@@ -345,15 +435,163 @@ func (d *DiffState) setSide(i int, hide []lineSpan, blks []block) {
 	// Canonicalize once per preparation, so heights can compare values
 	// without sorting again. Preserve same-place separators, annotations
 	// and late blocks in their original order.
-	slices.SortStableFunc(blks, compareBlockPosition)
+	if !blocksSorted(blks) {
+		slices.SortStableFunc(blks, compareBlockPosition)
+	}
 	s := &d.sides[i]
 	if !slices.Equal(s.hide, hide) {
-		s.hide, s.hideV = hide, s.hideV+1
+		if len(hide) == 0 {
+			s.hide = nil
+		} else {
+			s.hide = slices.Clone(hide)
+		}
+		s.hideV++
 	}
 	if !slices.Equal(s.blks, blks) {
-		s.blks = blks
+		if len(blks) == 0 {
+			s.blks = nil
+		} else {
+			s.blks = slices.Clone(blks)
+		}
 		d.blocksV++
 	}
+}
+
+type diffWrapBounds struct {
+	version uint64
+	text    rope.Text
+	tab     int
+	faces   [tokenKinds]uint8
+	hlGen   int
+	lines   []wrapHint
+}
+
+// A bit at i means a row may break before byte i. Zero size means
+// unknown; a measured line stores its displayed length plus one.
+type wrapHint struct {
+	breaks        [2]uint64
+	size, leading uint8
+	// plain is set for a line without faces, which wrapBreaks keeps
+	// whole when its cells multiplied out fit the width.
+	plain bool
+	// approx is set when plain came from unconfirmed tokenHighlighter state
+	// past frontier; the hint stays valid until frontier reaches the line.
+	approx bool
+}
+
+func (c *diffWrapBounds) scratch(v *view, n int, version uint64) wrapScratch {
+	frontier := -1
+	if th, ok := v.hl.(*tokenHighlighter); ok {
+		frontier = th.frontier
+	} else if v.hl == nil {
+		frontier = math.MaxInt
+	}
+	cell := v.widths.mono
+	if n < 128 || n > 16384 || cell <= 0 || v.tabSize < 1 || len(v.inlays)+len(v.repls) != 0 || len(v.faceTable) > 256 {
+		*c = diffWrapBounds{}
+		return wrapScratch{frontier: frontier}
+	}
+	// Require exact advances even when syntax highlighting changes faces.
+	for i := 0; i < max(1, len(v.faceTable)); i++ {
+		for _, w := range v.widthsOf(uint8(i)).ascii[32:127] {
+			if w != cell {
+				*c = diffWrapBounds{}
+				return wrapScratch{frontier: frontier}
+			}
+		}
+	}
+	if c.version != version || len(c.lines) != n || c.tab != v.tabSize || c.faces != v.faces || c.hlGen != v.hlGen || !c.text.Same(v.text) {
+		c.version = version
+		c.tab, c.text = v.tabSize, v.text
+		c.faces, c.hlGen = v.faces, v.hlGen
+		if cap(c.lines) < n || cap(c.lines) > 2*n {
+			c.lines = make([]wrapHint, n)
+		} else {
+			c.lines = c.lines[:n]
+			clear(c.lines)
+		}
+	}
+	return wrapScratch{hints: c.lines, first: v.diffColumns(0), frontier: frontier}
+}
+
+// Compute candidate breaks once from displayed text, after tab expansion.
+func (h *wrapHint) init(s string, plain bool) {
+	*h = wrapHint{}
+	if len(s) > 128 {
+		return
+	}
+	var prevCls uint8
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 32 || b > 126 {
+			*h = wrapHint{}
+			return
+		}
+		cls := asciiBreakClass[b]
+		if i > 0 && breakPairMask[prevCls]&(uint16(1)<<cls) != 0 {
+			h.breaks[i/64] |= 1 << (i % 64)
+		}
+		prevCls = cls
+	}
+	h.size = uint8(len(s) + 1)
+	h.leading = uint8(len(s) - len(strings.TrimLeft(s, " ")))
+	h.plain = plain
+}
+
+// Match rowEnd rounding, including when a single glyph exceeds the width.
+func (v *view) diffColumns(x float32) int {
+	n := 0
+	for n < 128 && (n == 0 || x+v.widths.mono <= v.wrapWidth) {
+		x += v.widths.mono
+		n++
+	}
+	return n
+}
+
+func (h *wrapHint) rows(v *view, first int) int {
+	n := int(h.size) - 1
+	cell := v.widths.mono
+	if n <= first || h.plain && float32(n)*cell <= v.wrapWidth {
+		return 1
+	}
+	indent := float32(0)
+	if v.wrapIndentMode != WrapIndentNone {
+		indent = float32(h.leading) * cell
+		if v.wrapIndentMode == WrapIndentDeeper {
+			indent += float32(v.tabSize) * cell
+		}
+		indent = min(indent, v.wrapWidth/2)
+	}
+	start, rows := 0, 1
+	next := first
+	if indent > 0 {
+		next = v.diffColumns(indent)
+	}
+	for end := first; end < n; end = start + next {
+		last := bits.Len64(h.breaks[0]&((uint64(1)<<(end+1))-1)) - 1
+		if end >= 64 {
+			if b := bits.Len64(h.breaks[1] & ((uint64(1) << (end - 63)) - 1)); b > 0 {
+				last = 63 + b
+			}
+		}
+		if last > start {
+			end = last
+		}
+		start = end
+		rows++
+	}
+	return rows
+}
+
+type wrapScratch struct {
+	next     int
+	first    int
+	frontier int
+	hints    []wrapHint
+	toks     []Token
+	segs     []dispSeg
+	faces    []faceRun
+	tabBuf   []byte
 }
 
 // wrapLineNow measures the wraps of a line, if not yet, as laying it out
@@ -362,7 +600,10 @@ func (d *DiffState) setSide(i int, hide []lineSpan, blks []block) {
 // of all its changes at each width the window is resized through, most of
 // them out of view, and shaping them took most of the time. A line laid
 // out already keeps its rows.
-func (v *view) wrapLineNow(i int) {
+func (v *view) wrapLineNow(i int, scratch *wrapScratch) {
+	// Advance even when a visible line has already been laid out.
+	slot := scratch.next
+	scratch.next++
 	w := &v.heights.wraps
 	if !w.on || i < 0 || i >= len(w.extra) || w.extra[i] != wrapUnknown {
 		return
@@ -371,14 +612,64 @@ func (v *view) wrapLineNow(i int) {
 		w.set(i, len(l.rows))
 		return
 	}
-	l := &lineLayout{n: i, start: v.text.LineStart(i)}
-	l.text = v.text.Slice(l.start, v.text.LineEnd(i))
-	l.toks, _ = v.tokens(i, l.text, nil)
-	v.display(l)
-	if v.styled || len(l.reps) > 0 {
-		l.faces = v.facesOf(l, nil)
+	if slot < len(scratch.hints) && scratch.hints[slot].size > 0 && v.wrapWidth > 0 &&
+		(!scratch.hints[slot].approx || i >= scratch.frontier) {
+		w.set(i, scratch.hints[slot].rows(v, scratch.first))
+		return
 	}
-	w.set(i, len(v.wrapBreaks(l.disp, l.faces, false))+1)
+	start := v.text.LineStart(i)
+	text := v.text.Slice(start, v.text.LineEnd(i))
+	exact := true
+	hasStyledTok := false
+	var toks []Token
+	if v.styled {
+		toks, exact = v.tokens(i, text, scratch.toks)
+		scratch.toks = toks[:0]
+		for _, tok := range toks {
+			if int(tok.Kind) < len(v.faces) && v.faces[tok.Kind] != 0 {
+				hasStyledTok = true
+				break
+			}
+		}
+	}
+	hasInlays := len(v.inlays) > 0 && len(v.inlaysIn(start, start+len(text))) > 0
+	hasRepls := len(v.repls) > 0 && len(v.replsIn(start, start+len(text))) > 0
+	if !hasStyledTok && !hasInlays && !hasRepls {
+		disp := text
+		if strings.IndexByte(text, '\t') >= 0 {
+			scratch.tabBuf = expandTabsInto(scratch.tabBuf[:0], text, v.tabSize)
+			disp = unsafe.String(unsafe.SliceData(scratch.tabBuf), len(scratch.tabBuf))
+		}
+		if slot < len(scratch.hints) && (exact || scratch.frontier >= 0) {
+			scratch.hints[slot].init(disp, true)
+			if !exact && scratch.hints[slot].size > 0 {
+				scratch.hints[slot].approx = true
+			}
+		}
+		w.set(i, v.wrapRowCount(disp, nil))
+		if cap(scratch.tabBuf) > 4096 {
+			scratch.tabBuf = nil
+		}
+		return
+	}
+	l := lineLayout{n: i, start: start, text: text, toks: toks, exact: exact, segs: scratch.segs}
+	v.display(&l)
+	if l.segs != nil {
+		scratch.segs = l.segs[:0]
+	}
+	if hasStyledTok || len(l.reps) > 0 {
+		l.faces = v.facesOf(&l, scratch.faces)
+	}
+	if slot < len(scratch.hints) && (exact || scratch.frontier >= 0) {
+		scratch.hints[slot].init(l.disp, len(l.faces) == 0)
+		if !exact && scratch.hints[slot].size > 0 {
+			scratch.hints[slot].approx = true
+		}
+	}
+	w.set(i, v.wrapRowCount(l.disp, l.faces))
+	if l.faces != nil {
+		scratch.faces = l.faces[:0]
+	}
 }
 
 // shownLines returns how many lines of a side's text the diff shows. A
@@ -391,7 +682,7 @@ func (v *view) wrapLineNow(i int) {
 func (d *DiffState) shownLines(text rope.Text, old bool) int {
 	n := text.LineCount()
 	switch {
-	case d.Editable:
+	case d.editable():
 		return n
 	case d.noLines(text, old):
 		return 0
@@ -448,7 +739,7 @@ func (d *DiffState) markEnds() {
 // either way. An empty text has no line to mark.
 func (d *DiffState) noNewlineAtEnd(text rope.Text, old bool) bool {
 	switch {
-	case d.Editable || text.Len() == 0:
+	case d.editable() || text.Len() == 0:
 		return false
 	case d.partial != nil && old:
 		return d.partial.oldNoEOL
@@ -496,7 +787,7 @@ func (d *DiffState) gaps(nOld, nNew int) []diffGap {
 		return nil
 	}
 	ctx := d.context()
-	var out []diffGap
+	out := d.gapList[:0]
 	pa, pb := 0, 0
 	for i := 0; i <= len(hunks); i++ {
 		na, nb := nOld, nNew
@@ -570,4 +861,24 @@ func annotationsKey(anns []DiffAnnotation) uint64 {
 		mix(uint64(math.Float32bits(a.Height)))
 	}
 	return h
+}
+
+// A single row that still fits has the same shaped text at the new width.
+// Keep only exact lines without width-dependent inline decorations.
+func (v *view) resizeDiffWrap(width float32) {
+	previous := v.lines.m
+	old := v.wrapWidth
+	v.setWrap(true, width)
+	if old == v.wrapWidth || v.wrapWidth <= 0 || len(v.inlays) != 0 || len(v.repls) != 0 {
+		return
+	}
+	for i, l := range previous {
+		if !l.exact || len(l.rows) != 1 || len(l.disp) > 128 || !v.summed(l.disp, l.faces, 0, len(l.disp)) || v.wrapRowCount(l.disp, l.faces) != 1 {
+			delete(previous, i)
+			continue
+		}
+		v.heights.wraps.set(i, 1)
+		v.measured.set(i, l.width)
+	}
+	v.lines.m = previous
 }

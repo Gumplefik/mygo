@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/internal/uihook"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -101,7 +102,7 @@ func TestDiffViewerConnectorsSeparators(t *testing.T) {
 	tt.Frame()
 	tt.Frame()
 	expanding := 0
-	for _, n := range tt.Access().Nodes {
+	for _, n := range uihook.AccessTree(tt.Tester).Nodes {
 		if n.Label == "Expand 27 unmodified lines" {
 			expanding++
 			if float32(n.Bounds.X) > d.eds[0].r.W {
@@ -111,6 +112,27 @@ func TestDiffViewerConnectorsSeparators(t *testing.T) {
 	}
 	if expanding != 1 {
 		t.Fatalf("%d first separators with a button, want 1: %v", expanding, tt.Texts())
+	}
+}
+
+// Lines deleted from the end of a text with a final newline are marked below
+// the last line shown, not below the empty line after the newline, which the
+// diff hides.
+func TestDiffViewerConnectorsMarkDeletionsAfterTheLastLine(t *testing.T) {
+	d := &DiffState{
+		Old:        NewBuffer("keep\ngone one\ngone two\n"),
+		New:        NewBuffer("keep\n"),
+		Connectors: true,
+	}
+	tt := newTester(func() { DiffView(d).Style(fillStyle) }, 600, 400)
+	tt.Frame()
+	tt.Frame()
+	last := d.shownLines(d.eds[1].view.text, false) - 1
+	if last != 0 {
+		t.Fatalf("the new side shows %d lines, want 1", last+1)
+	}
+	if st := d.sides[1].lineStyle(last); st.edgeBottom.A == 0 {
+		t.Fatal("the last shown line has no mark under it for the deleted lines")
 	}
 }
 
@@ -152,7 +174,7 @@ func TestDiffViewerConnectorsDividerAndSeparators(t *testing.T) {
 		t.Fatalf("built %d blank halves of separators and %d full ones, want a blank one for each", blanks, full)
 	}
 	groups := 0
-	for _, n := range tt.Access().Nodes {
+	for _, n := range uihook.AccessTree(tt.Tester).Nodes {
 		if n.Role == ui.RoleGroup && strings.HasSuffix(n.Label, " unmodified lines") && !strings.HasPrefix(n.Label, "Expand") {
 			groups++
 			if n.Bounds.X >= float64(ws[0]) {

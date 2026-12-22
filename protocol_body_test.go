@@ -15,6 +15,7 @@ import (
 
 	"github.com/egoist/mygo/internal/platform"
 	"github.com/egoist/mygo/internal/wait"
+	"github.com/egoist/mygo/protocol"
 )
 
 // Handlers see a body's length, which backends know, as servers' requests
@@ -30,7 +31,7 @@ func TestProtocolContentLength(t *testing.T) {
 
 	var length int64
 	var noBody bool
-	if err := Protocol.HandleFunc("bodylen", func(w http.ResponseWriter, r *http.Request) {
+	if err := protocol.HandleFunc("bodylen", func(w http.ResponseWriter, r *http.Request) {
 		length, noBody = r.ContentLength, r.Body == http.NoBody
 		if r.URL.Path == "/proxy" {
 			r.Host = target.Host
@@ -39,7 +40,7 @@ func TestProtocolContentLength(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	defer Protocol.Unhandle("bodylen")
+	defer protocol.Unhandle("bodylen")
 	_, fw := testWindow(t, WindowOptions{})
 	serve := func(path string, header http.Header, body io.ReadCloser) *recorder {
 		t.Helper()
@@ -78,5 +79,66 @@ func TestProtocolContentLength(t *testing.T) {
 	serve("/", nil, io.NopCloser(strings.NewReader(payload)))
 	if length != -1 {
 		t.Errorf("unknown length: ContentLength %d", length)
+	}
+}
+
+func TestProtocolReservationRelease(t *testing.T) {
+	if err := protocol.SetBodyLimits(protocol.BodyLimits{MaxInFlightRequestBodyBytes: 1}); err != nil {
+		t.Fatal(err)
+	}
+	defer protocol.SetBodyLimits(protocol.BodyLimits{})
+	_, fw := testWindow(t, WindowOptions{})
+	for _, mode := range []string{"finish", "panic", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			started := make(chan struct{})
+			if err := protocol.HandleFunc("reserved", func(w http.ResponseWriter, r *http.Request) {
+				close(started)
+				switch mode {
+				case "panic":
+					panic("handler failed")
+				case "cancel":
+					<-r.Context().Done()
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			defer protocol.Unhandle("reserved")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			rec := &recorder{finished: make(chan struct{})}
+			req := &platform.SchemeRequest{Context: ctx, Method: "POST", URL: "reserved://localhost/", Body: platform.BytesBody([]byte("x")), Responder: rec}
+			if status := req.BodyReservation.Reserve(1); status != 0 {
+				t.Fatal(status)
+			}
+			onMain(func() { fw.H.SchemeRequest(req) })
+			wait.For(t, "handler entry", started)
+			cancel()
+			wait.For(t, "response completion", rec.finished)
+			var next platform.SchemeBodyReservation
+			defer next.Release()
+			if status := next.Reserve(1); status != 0 {
+				t.Fatalf("after %s: status %d", mode, status)
+			}
+		})
+	}
+}
+
+// A body the backend refused (protocol.SetBodyLimits) is answered with
+// its status, and the handler never runs.
+func TestProtocolRejectedBody(t *testing.T) {
+	called := false
+	if err := protocol.HandleFunc("rejected", func(w http.ResponseWriter, r *http.Request) {
+		called = true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer protocol.Unhandle("rejected")
+	_, fw := testWindow(t, WindowOptions{})
+	rec := &recorder{finished: make(chan struct{})}
+	req := &platform.SchemeRequest{Context: t.Context(), Method: "POST", URL: "rejected://localhost/", RejectStatus: 413, Responder: rec}
+	onMain(func() { fw.H.SchemeRequest(req) })
+	wait.For(t, "response", rec.finished)
+	if rec.status != 413 || called {
+		t.Errorf("status %d, handler called %v", rec.status, called)
 	}
 }

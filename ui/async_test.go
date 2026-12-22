@@ -77,6 +77,194 @@ func land(t *testing.T, tt *Tester, c *fetchCall, r fetchReply) {
 	tt.Frame()
 }
 
+func TestAsyncSourceCacheHit(t *testing.T) {
+	tt := NewTester(func() {
+		name, source := NewAsyncSource[string]()
+		source.Resolve("Ada")
+		Loading(func() { t.Error("a cache hit made the loading fallback") }, func() { Text(name) })
+	}, 200, 200)
+	defer tt.Close()
+	wantTexts(t, tt, "Ada")
+	if len(tt.OwnedWrites()) != 0 || len(tt.Untracked()) != 0 || len(tt.StaticEffects()) != 0 || tt.Timers() != 0 {
+		t.Errorf("owned writes %v, untracked reads %v, static effects %v, timers %d", tt.OwnedWrites(), tt.Untracked(), tt.StaticEffects(), tt.Timers())
+	}
+}
+
+func TestAsyncSourcePending(t *testing.T) {
+	var name *Async[string]
+	var source *AsyncSource[string]
+	tt := NewTester(func() {
+		name, source = NewAsyncSource[string]()
+		Loading(func() { Text("loading") }, func() {
+			Text(name)
+			Text("updating").Hidden(func() bool { return !IsPending(func() { name.Get() }) })
+		})
+	}, 200, 200)
+	defer tt.Close()
+	wantTexts(t, tt, "loading")
+	source.Resolve("Ada")
+	tt.Frame()
+	wantTexts(t, tt, "Ada")
+	source.SetPending()
+	tt.Frame()
+	wantTexts(t, tt, "Ada", "updating")
+	source.Resolve("Grace")
+	tt.Frame()
+	wantTexts(t, tt, "Grace")
+}
+
+func TestAsyncSourceRetry(t *testing.T) {
+	var name *Async[string]
+	var source *AsyncSource[string]
+	var reset func()
+	tries := 0
+	tt := NewTester(func() {
+		name, source = NewAsyncSource[string]()
+		source.OnRetry(func() { tries++ })
+		Errored(func(err error, r func()) { Text(err.Error()); reset = r }, func() {
+			Loading(func() { Text("loading") }, func() {
+				Text(name)
+				Text(NewMemo(func() string { return strings.ToUpper(name.Get()) }))
+			})
+		})
+	}, 200, 200)
+	defer tt.Close()
+	source.Reject(errors.New("offline"))
+	tt.Frame()
+	wantTexts(t, tt, "offline")
+	reset()
+	tt.Frame()
+	wantTexts(t, tt, "loading")
+	if tries != 1 {
+		t.Fatalf("reset asked %d times, want once", tries)
+	}
+	source.Resolve("Ada")
+	Refresh(name)
+	tt.Frame()
+	wantTexts(t, tt, "Ada", "ADA")
+	if tries != 2 || IsPending(func() { name.Get() }) {
+		t.Error("Refresh should ask again quietly")
+	}
+	RefreshCoalesced(name)
+	if tries != 3 {
+		t.Errorf("RefreshCoalesced asked %d times in all, want 3: it is Refresh for a source", tries)
+	}
+}
+
+func TestAsyncSourceRetryFlush(t *testing.T) {
+	var reset func()
+	var seen []string
+	tt := NewTester(func() {
+		name, source := NewAsyncSource[string]()
+		source.Reject(errors.New("offline"))
+		source.OnRetry(func() {
+			source.Resolve("Ada")
+			Flush()
+		})
+		Errored(func(_ error, r func()) { reset = r }, func() {
+			Effect(func() { seen = append(seen, name.Get()) })
+		})
+	}, 200, 200)
+	defer tt.Close()
+	reset()
+	if !slices.Equal(seen, []string{"Ada"}) {
+		t.Fatalf("effect saw %q, want Ada once", seen)
+	}
+}
+
+func TestAsyncSourceDisposed(t *testing.T) {
+	on := NewSignal(true)
+	var name *Async[string]
+	var source *AsyncSource[string]
+	tt := NewTester(func() {
+		Show(on, func() {
+			name, source = NewAsyncSource[string]()
+			source.Resolve("Ada")
+			source.OnRetry(func() { t.Error("retried after disposal") })
+			OnCleanup(func() { Refresh(name) })
+		})
+	}, 200, 200)
+	defer tt.Close()
+	on.Set(false)
+	tt.Frame()
+	Refresh(name)
+	source.Reject(errors.New("late"))
+	source.Resolve("late")
+	source.SetPending()
+	if name.Peek() != "Ada" || IsPending(func() { name.Get() }) {
+		t.Error("a late update changed a disposed Async")
+	}
+}
+
+// errBanner shows a's error, read with Err, which never fails it.
+func errBanner[T any](a *Async[T]) {
+	Text(func() string {
+		if err := a.Err(); err != nil {
+			return "error " + err.Error()
+		}
+		return "no error"
+	})
+}
+
+// Stale reports a failure beside the value: what reads the value keeps
+// it, no Errored shows, nothing is pending, and Err reports the failure
+// until a value lands. Before a first value there is nothing to keep,
+// and Stale is Reject.
+func TestAsyncSourceStale(t *testing.T) {
+	var source *AsyncSource[string]
+	view := func() {
+		var name *Async[string]
+		name, source = NewAsyncSource[string]()
+		errBanner(name)
+		Errored(func(err error, _ func()) { Text("failed " + err.Error()) }, func() {
+			Loading(func() { Text("loading") }, func() {
+				Text(name)
+				Text("updating").Hidden(func() bool { return !IsPending(func() { name.Get() }) })
+			})
+		})
+	}
+	tt := NewTester(view, 200, 200)
+	defer tt.Close()
+	source.Resolve("Ada")
+	source.SetPending()
+	tt.Frame()
+	wantTexts(t, tt, "no error", "Ada", "updating")
+	source.Stale(errors.New("offline"))
+	tt.Frame()
+	wantTexts(t, tt, "error offline", "Ada")
+	source.Resolve("Grace")
+	tt.Frame()
+	wantTexts(t, tt, "no error", "Grace")
+
+	first := NewTester(view, 200, 200)
+	defer first.Close()
+	source.Stale(errors.New("offline"))
+	first.Frame()
+	wantTexts(t, first, "error offline", "failed offline")
+}
+
+// Err reads a failed fetch's error without failing what reads it, and
+// is nil again once a value lands.
+func TestAsyncErr(t *testing.T) {
+	f := newFetcher()
+	key := NewSignal("a")
+	tt := NewTester(func() {
+		a := NewAsync(key.Get, f.fetch)
+		errBanner(a)
+		Errored(func(err error, _ func()) { Text("failed " + err.Error()) }, func() { Text(a) })
+	}, 200, 200)
+	defer tt.Close()
+	land(t, tt, f.next(t), fetchReply{err: errors.New("boom")})
+	wantTexts(t, tt, "error boom", "failed boom")
+	key.Set("b")
+	tt.Frame()
+	land(t, tt, f.next(t), fetchReply{v: "b"})
+	wantTexts(t, tt, "no error", "b")
+	if err := (*Async[string])(nil).Err(); err != nil {
+		t.Error(err)
+	}
+}
+
 // The first load shows Loading's fallback, with the content made behind
 // it; a fetch for a new key keeps the value shown, which IsPending tells,
 // and never shows the fallback again.
@@ -175,6 +363,44 @@ func TestAsyncRefreshQuiet(t *testing.T) {
 	}
 	if len(tt.OwnedWrites()) != 0 {
 		t.Errorf("Refresh in a handler reported: %q", tt.OwnedWrites())
+	}
+}
+
+// RefreshCoalesced fetches at once with no fetch in flight; with one, it
+// lets it land, however many requests come meanwhile, and then fetches
+// once more, where Refresh would cancel it on each request and no value
+// would land while they keep coming.
+func TestAsyncRefreshCoalesced(t *testing.T) {
+	f := newFetcher()
+	f.deaf = true
+	var a *Async[string]
+	tt := NewTester(func() {
+		a = NewAsync(func() string { return "k" }, f.fetch)
+		Text(func() string { return "v " + a.Get() })
+		Button("reload").OnClick(func() { RefreshCoalesced(a) })
+	}, 200, 200)
+	defer tt.Close()
+	land(t, tt, f.next(t), fetchReply{v: "1"})
+	tt.Click("reload")
+	tt.Frame()
+	slow := f.next(t)
+	for range 3 {
+		tt.Click("reload")
+		tt.Frame()
+	}
+	f.none(t)
+	land(t, tt, slow, fetchReply{v: "2"})
+	if !tt.HasText("v 2") {
+		t.Fatalf("texts %q, want the fetch in flight landed", tt.Texts())
+	}
+	again := f.next(t)
+	land(t, tt, again, fetchReply{v: "3"})
+	if !tt.HasText("v 3") {
+		t.Fatalf("texts %q, want the fetch after it landed", tt.Texts())
+	}
+	f.none(t)
+	if len(tt.OwnedWrites()) != 0 {
+		t.Errorf("RefreshCoalesced in a handler reported: %q", tt.OwnedWrites())
 	}
 }
 
@@ -350,6 +576,26 @@ func TestOwnedWrites(t *testing.T) {
 	src.Set(2)
 	if n := len(tt.OwnedWrites()); n != 3 {
 		t.Errorf("reported %d writes after a handler and a change, want 3 (the effect's again)", n)
+	}
+}
+
+// The methods of MyGo's elements that keep what they are given in a signal
+// of their own report no write in the view calling them.
+func TestElementSettersReportNoWrites(t *testing.T) {
+	tags := NewSignalFunc([]string(nil), slices.Equal)
+	tt := NewTester(func() {
+		RangeCalendar(NewSignal(DateRange{})).Months(2)
+		ShortcutRecorder(NewSignal(KeyShortcut{})).Placeholder("None")
+		ShortcutRecorder(NewSignal(KeyShortcut{})).Element.Placeholder("None")
+		MultiSelect(tags, []string{"a"}).Placeholder("Tags")
+		TokenField(tags, []string{"a"}).Query(NewSignal(""))
+		List([]int{1}, self, func(int, ListRow) { Text("row") }).KeepAccent()
+	}, 800, 800)
+	if w := tt.OwnedWrites(); len(w) > 0 {
+		t.Errorf("reported writes: %q", w)
+	}
+	if !tt.HasText("None") {
+		t.Errorf("the recorder does not show its placeholder: %q", tt.Texts())
 	}
 }
 

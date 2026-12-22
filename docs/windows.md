@@ -53,7 +53,7 @@ on the screen. Sizes and positions are in device-independent pixels.
 | `Frameless` | no title bar and borders: the page draws them, see [custom title bars](frontend.md#custom-title-bars), or the [native UI](ui/windows.md) |
 | `TitleBarStyle` | hides the title bar but keeps the window buttons over the page, see [custom title bars](frontend.md#custom-title-bars), or over [native UI](ui/windows.md) |
 | `TrafficLightPosition` | moves the window buttons of a hidden title bar (macOS) |
-| `TitleBarHeight` | the height of the title bar the page draws under the window buttons (Linux, Windows) |
+| `TitleBarHeight` | the height of the title bar the page draws under the window buttons, centered in it on macOS and Linux |
 | `HideWindowButtons` | hides the window buttons of a hidden title bar, which keeps its resizing top edge, shadow and corners: the page draws its own and calls `Minimize`, `Maximize`, `Unmaximize` and `Close` |
 | `Transparent`, `Vibrancy` | a transparent window, and the material behind a transparent page or [native UI](ui/windows.md) (macOS, Windows 11 22H2): `VibrancyGlass` and `VibrancyGlassClear` are macOS 26's Liquid Glass. On Windows, a transparent window of native UI shows what is behind it where it draws nothing, and a window with a material has no menu bar: Alt and F10 open its menus in a popup |
 | `VibrancyTint` | tints Liquid Glass, in CSS syntax such as `"rgba(0, 122, 255, 0.3)"` or `"light-dark(...)"`; other materials and platforms ignore it (macOS 26). `SetVibrancyTint` changes it later |
@@ -61,6 +61,7 @@ on the screen. Sizes and positions are in device-independent pixels.
 | `BackgroundColor` | fills the window until the page paints, in CSS syntax such as `"#1e1e1e"`, or `"light-dark(#f5f5f7, #1e1e1e)"` to follow the appearance |
 | `Opacity` | between 0 and 1 |
 | `IgnoreMouseEvents` | creates the window letting the mouse through to what is behind it, as `SetIgnoreMouseEvents(true)` does later (see [click-through windows](#click-through-windows)) |
+| `ContentProtection` | creates the window excluded from screenshots and screen recordings, as `SetContentProtection(true)` does later, so it never flashes into a capture before it shows (macOS, Windows) |
 | `DisableResize`, `DisableMove`, `DisableMinimize`, `DisableMaximize`, `DisableClose`, `DisableFocus`, `DisableFullScreen`, `DisableShadow` | take abilities away. `DisableFocus` keeps the window from taking focus or activating the app when shown or clicked — useful for HUDs and edge sensors; because it never takes keyboard focus, it cannot receive text input (desktop only; flyouts use `FlyoutOptions.Focusable`). On Linux under Wayland, `DisableShadow` keeps a frameless window or a hidden title bar without the shadow and border GTK draws around them. On Windows, a frameless window with `DisableShadow` and `DisableResize`, and no `CornerRadius`, shows nothing of the system's: it takes any size, below the 136 by 39 pixels Windows keeps windows with a caption at, and a panel keeps square corners |
 | `AlwaysOnTop` | keeps the window above others; under Wayland only a frameless one out of the taskbar, see [click-through windows](#click-through-windows) |
 | `SkipTaskbar` | leaves the window out of the taskbar (Linux, Windows) |
@@ -116,8 +117,9 @@ is written when the window closes and when the app quits. The next window
 created with the same key, at the next launch for example, gets them back,
 as long as it would show on a connected display, no larger than that
 display's work area and with its title bar inside it. They override `X`, `Y`,
-`Width`, `Height`, `UseContentSize`, `Maximized` and `FullScreen`, which
-stay the defaults of the first launch. Give each kind of window its own key:
+`Width`, `Height`, `Maximized` and `FullScreen`, which stay the defaults of
+the first launch. The size limits hold at every launch, those of the page
+area with `UseContentSize`. Give each kind of window its own key:
 `"main"`, `"preferences"`.
 
 On Windows, a state also keeps the window's bounds in the screen's pixels
@@ -284,7 +286,9 @@ Other properties:
   `SetMaximumSize` gives grows or shrinks to them, its top-left corner
   staying put, unless it is minimized, maximized or in full screen.
 - `SetIcon(png)` gives the window its own icon in its title bar and taskbar
-  button (Linux, Windows).
+  button (Linux, Windows). On Wayland this takes GTK 4.20 or later and
+  a compositor that supports `xdg-toplevel-icon-v1`. Other Wayland
+  desktops use the icon from the desktop entry.
 - `SetSkipTaskbar` hides the window from the taskbar (Linux, Windows).
 - `SetAutoHideMenuBar` hides the menu bar until Alt or F10, or shows it
   for good again (Linux, Windows).
@@ -370,6 +374,38 @@ on Windows its title bar and Mica stay active too. A window that never had
 the keyboard counts as active, so that the first frame of a window about
 to take it is drawn active; one shown with `ShowInactive` is not. Panels,
 and flyouts without a parent, are always active.
+
+## Sharing
+
+`Window.Share` shows the system's share sheet for the window, which offers
+the apps and services that take text, a link or files: Mail, Messages,
+AirDrop and Notes on macOS, Nearby Share, Mail and the apps that are share
+targets on Windows, and the phones' sheets:
+
+```go
+b := shareButton.Bounds()
+err := win.Share(mygo.ShareOptions{
+	Text:  "Our trip",
+	URL:   "https://example.com/trip",
+	Files: []string{photoPath},
+	// The share button, which macOS's picker and an iPad's sheet point at.
+	X: float64(b.X), Y: float64(b.Y), Width: float64(b.W), Height: float64(b.H),
+})
+if errors.Is(err, errors.ErrUnsupported) {
+	// Linux has no share sheet.
+}
+```
+
+`mygo.Share` does the same over the focused window, and fails with
+`mygo.ErrNoWindow` on a desktop with none focused. On macOS the picker
+points at `X`, `Y`, `Width` and `Height`, in the window's content area,
+or at its middle without them. Windows places its share window itself and
+shows `Title` at its top, which defaults to the first file's name, the URL
+or the text. `Share` returns once the sheet shows, not when the user has
+picked a service or dismissed it. Linux desktops and browsers have no
+share sheet, and `Share` fails there with an error that is
+`errors.ErrUnsupported`. `examples/share` shares text, a link and a file
+from its buttons.
 
 ## Child and modal windows
 
@@ -668,8 +704,6 @@ hides. Clicks in the panel leave it active too.
 ```go
 mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory) // no Dock icon (macOS)
 mygo.App.OnWindowAllClosed(func() {})                     // keep running with no window
-var quitting bool // a quit closes the panel
-mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { quitting = true })
 
 mygo.App.WhenReady(func() {
 	panel := mygo.NewWindow(mygo.WindowOptions{
@@ -686,7 +720,7 @@ mygo.App.WhenReady(func() {
 	// on Escape, Cmd-W or Alt-F4, and as the user goes elsewhere. A quit
 	// closes it: a window kept open cancels the quit.
 	panel.OnClose(func(e *mygo.CloseEvent) {
-		if !quitting {
+		if !e.Quitting {
 			e.PreventDefault()
 			panel.Hide()
 		}
@@ -808,7 +842,7 @@ slow work. Each `On…` method returns a function that removes the listener.
 
 | Event | When |
 |---|---|
-| `OnClose(func(e *mygo.CloseEvent))` | the window is about to close, by the user or `Close`; `e.PreventDefault()` keeps it open |
+| `OnClose(func(e *mygo.CloseEvent))` | the window is about to close, by the user or `Close`; `e.PreventDefault()` keeps it open, and `e.Quitting` says that the app is quitting, which closes it |
 | `OnClosed` | the window closed |
 | `OnFocus`, `OnBlur` | it gained or lost the keyboard focus |
 | `OnShow`, `OnHide` | it was shown or hidden |
@@ -887,6 +921,7 @@ mygo.NewWindow(mygo.WindowOptions{
 | `ContentRules` | rules that block what the page loads and hide parts of it, see [blocking content](#blocking-content) |
 | `BackgroundThrottling` | `ThrottlingOn` (the web view's own) or `ThrottlingOff`, which keeps the page running while its window is hidden, minimized or covered, see [background pages](#background-pages) |
 | `Autoplay` | `AutoplayUserGesture` (the web view's own policy) or `AutoplayAllow`, which lets the page play audible media before the user clicked or typed in it, in a hidden window too, see [autoplay](#autoplay) |
+| `HighRefreshRate` | lets WebKit render above 60 FPS on ProMotion and high-refresh external displays instead of preferring updates near 60 FPS (macOS via private WebKit preferences, omitted in `mygo_appstore` builds; Linux via WebKitGTK 2.42+ features; WebView2 already follows the display's refresh rate) |
 | `Session` | the store of the page's cookies, storage and caches, apart from other sessions', see [sessions](app.md#sessions); nil is the default session |
 
 `UserAgentSuffix` is for the sites that want to see the app, and for the ones
@@ -907,6 +942,7 @@ Page events, on `win.Page()`:
 | `OnRenderProcessGone(func(reason string))` | the web content process crashed or was killed; `Reload` recovers |
 | `OnAudibleChanged(func(audible bool))` | the page started or stopped [making sound](#sound) |
 | `OnCaptureStateChanged(func(kind mygo.CaptureKind, s mygo.CaptureState))` | the page started or stopped [capturing](#camera-and-microphone) the camera, the microphone or the display, or the capture was muted or unmuted |
+| `OnConsoleMessage(func(m mygo.ConsoleMessage))` | the page [logged](#the-pages-console) with its console, or did not catch an error |
 
 Keep a window on the app's own pages and open other links in the browser:
 
@@ -1460,6 +1496,54 @@ dialog, WebKitGTK's chooser; macOS never asks). A refusal on Linux ends
 the load as a cancellation, which `OnDidFinishLoad` reports and
 `OnDidFailLoad` does not.
 
+### File choosers
+
+When a page's `<input type="file">` opens a file picker,
+`Page.OnFileChooser` lets the app answer with local file paths the user
+already chose in the host, cancel without showing a dialog, or fall back
+to the system picker:
+
+```go
+var pending string
+win.Page().OnFileChooser(func(fc *mygo.FileChooser) {
+	if pending == "" {
+		return // show the system dialog
+	}
+	path := pending
+	pending = ""
+	if err := fc.SetFiles(path); err != nil {
+		fc.Cancel()
+	}
+})
+```
+
+Listeners run synchronously on the main thread in registration order and
+stop as soon as one calls `SetFiles`, `Cancel`, or `Default`. If every
+listener returns without answering, the system file dialog opens. Once
+answered or once the listeners return, the `FileChooser` expires so it
+cannot be reused later. `SetFiles` checks that every path is absolute,
+exists on disk, and satisfies `IsMultiple` and `AllowsDirectories`
+without reading file contents; the web view streams the file directly
+from disk. For large uploads, target a real HTTP endpoint rather than
+package `protocol`, which buffers custom-scheme request bodies in memory.
+
+Platform differences:
+
+- **macOS:** WKWebView's open panel delegate. `Cancel` passes `nil` to
+  the completion handler (firing the input's `cancel` event); `Default`
+  shows the standard `NSOpenPanel` sheet.
+- **Linux:** WebKitGTK's `run-file-chooser` signal. `Default` returns
+  `false` so WebKitGTK shows its GTK file chooser. `AllowsDirectories`
+  is always `false`.
+- **Windows:** WebView2's DevTools protocol
+  (`Page.setInterceptFileChooserDialog`) for the main document and
+  same-process iframes; out-of-process cross-origin iframes are not
+  intercepted. `Default` opens MyGo's native open dialog and writes the
+  chosen paths back via `DOM.setFileInputFiles`. `Cancel` leaves the
+  input unchanged without firing a DOM `cancel` event.
+- **Mobile and browsers:** `OnFileChooser` is a no-op and file inputs
+  keep the platform's default picker.
+
 ### Blocking content
 
 Content rules block what pages load and hide parts of them, as ad and
@@ -1516,6 +1600,53 @@ adopts. There:
   response.
 - An element whose own `style` says `display: ... !important` stays: the
   style sheet is the page's, where WebKit's is the user's, which wins.
+
+### The page's console
+
+`OnConsoleMessage` hears what the page logs with its console and the
+errors it does not catch, which otherwise only the web inspector shows:
+to see what the pages of a production build do, whose inspector is off, in
+a self-test, in CI, for an agent driving the app or in a user's bug
+report:
+
+```go
+win.Page().OnConsoleMessage(func(m mygo.ConsoleMessage) {
+	log.Printf("[%s] %s (%s:%d)", m.Level, m.Text, m.URL, m.Line)
+})
+```
+
+| Field | |
+|---|---|
+| `Level` | `ConsoleLog`, `ConsoleInfo`, `ConsoleWarn`, `ConsoleError` or `ConsoleDebug`, the console method's: `console.trace` logs, and a failed `console.assert`, an uncaught error and a promise rejected with no handler are errors |
+| `Text` | the message, as the inspector shows it: the arguments separated by spaces, after the substitutions of a first string (`%s`, `%d`, `%i`, `%f`, `%o`, `%O`, and `%c`, whose styles show nothing), with previews of other values, as `{id: 1, tags: ["a"]}`, which read no getter and go three levels deep. An uncaught error is `Uncaught TypeError: x is null`, a rejection `Uncaught (in promise)` and its reason, and a failed assertion `Assertion failed: ` and its message |
+| `URL`, `Line`, `Column` | where the code that logged or threw is: the script's URL, or the document's for a script in it, with the line and column from 1; empty and 0 where the engine tells none, as for code that `Page.Eval` runs. On Windows, too, the URLs of the app's schemes are `app://localhost/…`, as `Page.URL` gives them, though WebView2 serves them at `http://app.localhost/…` |
+| `Stack` | the stack of an uncaught error, of a rejection whose reason is an `Error` and of `console.trace`, one frame per line, as the engine writes them but with the app's URLs as in `URL`; empty for the other messages |
+
+A message is cut, its text ending with "…", to fit in 16 KiB, and in 4 KiB in
+an [untrusted page](frontend.md#untrusted-pages), so that an object logged
+in a loop costs little. Listeners run on the main thread, in the order the
+page logged, so they must not block.
+
+Pages pay for it only while there are listeners. The first one makes the
+window's pages run a script of MyGo's at document start, after MyGo's
+runtime and before `PreloadScript`, and runs it in the page showing at
+once; once the last one goes, the pages loaded next run it no more, and
+the page showing keeps its wrappers, which a wrapper of the page's own (an
+error reporter's) may call, but they format and tell nothing until a
+listener comes. The script wraps the console's methods, which still log to
+the inspector, though the inspector then shows MyGo's script as where they
+were called, and listens for the window's `error` and `unhandledrejection`
+events: a page whose own listener calls `preventDefault()` hides the error
+from the inspector, not from Go. It works the same on macOS, Linux and Windows, in
+pages of any origin.
+
+It hears the page's own document, not its iframes or its workers, and only
+what goes through the console's methods: what the engine logs itself, as a
+resource that failed to load or a violation of the page's Content Security
+Policy, goes to the inspector alone. On macOS and Linux, `Page.Eval` of code
+that is not an expression, such as `a(); b()`, which MyGo tries as one
+first, makes WebKit fire the page's `error` event with `Script error.`,
+which a listener hears as `Uncaught Script error.`.
 
 ### The web inspector
 

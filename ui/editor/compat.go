@@ -51,7 +51,8 @@ type InputEvent struct {
 	// X and Y are where the pointer is in the editor's box, DX and DY how
 	// far InputScroll scrolls.
 	X, Y, DX, DY float32
-	// Button is the pointer's button, 0 the primary, 1 the secondary;
+	// Button is the pointer's button, 0 the primary, 1 the secondary, and
+	// -1 none, as an InputPointerMove of the pointer moving unpressed;
 	// Clicks counts the clicks of a press.
 	Button, Clicks int
 	// Canceled marks an InputPointerUp that ends a press the system took.
@@ -71,6 +72,10 @@ type ScrollbarStyle struct {
 	Flush bool
 	// MinLength is the shortest the thumb gets, 24 when 0.
 	MinLength float32
+	// MaxLengthRatio caps the thumb's length to that fraction of the track's
+	// inner length, in (0, 1]; 0 leaves it uncapped, and 1 overrides a
+	// theme's cap to uncapped.
+	MaxLengthRatio float32
 	// Track fills the bar behind the thumb, none when zero; Thumb colors
 	// the thumb, Hover while the pointer is over the bar and Active while
 	// it is dragged.

@@ -27,13 +27,13 @@ which `go tool mygo` runs at the version it pins.
 The CLI is a Go program, which Go runs too, without installing it:
 
 ```sh
-go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.13 init my-app
+go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.14 init my-app
 ```
 
 `go install` puts `mygo` on your `PATH`:
 
 ```sh
-go install github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.13
+go install github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.14
 ```
 
 Either way, building apps needs Go, which compiles them.
@@ -59,17 +59,19 @@ icon. The module has the CLI as a [tool](https://go.dev/doc/modules/managing-dep
 so `go tool mygo dev` and `go tool mygo build` run the version it pins,
 without Bun. See [native UI](getting-started.md#native-ui).
 
-Both templates include the `mygo-skills` agent skill in
-`.agents/skills/mygo-skills/`, which has agents load MyGo's guidance from
-the CLI the project pins ([mygo skills](#mygo-skills)): maintaining the
-app (element lifetimes, stable identity, threading, testing, upgrades),
-native modules, and driving the running app.
+Both templates include the `mygo-skills` agent skill, in
+`.agents/skills/mygo-skills/` for Codex and the agents that read skills
+there, and in `.claude/skills/mygo-skills/` for Claude Code. It has
+agents load MyGo's guidance from the CLI the project pins
+([mygo skills](#mygo-skills)): maintaining the app (element lifetimes,
+stable identity, threading, testing, upgrades), native modules, and
+driving the running app.
 
 | Flag | |
 |---|---|
 | `-template` | `web`, a TypeScript frontend (the default), or `native`, native UI in Go |
 | `-name` | the app's name (default: the directory's name) |
-| `-module` | the Go module path (default: the directory's name) |
+| `-module` | the Go module path (default: the app's name in lower case with hyphens, as `my-app`, and `-app` after a name Go has taken, as `time-app`) |
 | `-mygo` | a checkout of MyGo to use, through a `replace` directive, instead of the released module; the scripts then run the checkout's CLI with `go run`; run `bun install && bun run build` in the checkout first, for the web template |
 
 ## mygo skills
@@ -96,8 +98,9 @@ mygo install-skills [dir]
 ```
 
 Installs or updates the `mygo-skills` skill in an existing project's
-`.agents/skills/`, and removes the copies of the `mygo-maintenance` and
-`mygo-native-modules` guides that earlier versions installed, which
+`.agents/skills/` and `.claude/skills/`, and removes the copies of the
+`mygo-maintenance` and `mygo-native-modules` guides that earlier
+versions installed, which
 `mygo skills` serves now. The directory defaults to the current directory;
 no project configuration, Go build, or frontend tools are needed. New
 projects receive the skill through `mygo init` too. Other skills and extra
@@ -308,9 +311,10 @@ or zig, for every platform, writes the files to publish into
 `.mygo/native/release` of the module, named after their SHA-256, and
 their names, URLs and SHA-256 into `mygo-plugin.json`. Swift builds on a
 Mac, universal, as a `.tar.gz` with the frameworks it brings
-(`darwin-universal`). Platforms that do not build here (Rust's and
-Swift's macOS libraries off a Mac) are listed at the end and left as they
-were. Flags go before the directory. `mygo dev` and `mygo build` build the
+(`darwin-universal`), which needs Xcode: the Command Line Tools build
+this Mac's architecture alone, with `-target host`. Platforms that do
+not build here (Rust's and Swift's macOS libraries off a Mac) are listed
+at the end and left as they were. Flags go before the directory. `mygo dev` and `mygo build` build the
 modules and libraries of the app's own packages themselves; this
 publishes those of a package for the apps of others, and for machines
 without the languages' tools.
@@ -429,6 +433,7 @@ Prints the version of the CLI.
 |---|---|
 | `CGO_ENABLED` | `0` by default when unset or empty; set to `1` for app dependencies that need cgo, including in `mygo dev`, `mygo build` and `mygo generate` |
 | `MYGO_LDFLAGS` | more `-ldflags` for the builds of `mygo build`, after its own, such as `-X example.com/app/internal/crash.DSN=…` or `-buildid=`; split at spaces outside quotes, as `go build -ldflags` splits them |
+| `MYGO_SWIFT_FLAGS` | more flags for the `swift build` and `swift package` that the CLI runs for native modules and libraries, after its own, such as `--disable-sandbox` where SwiftPM runs inside another sandbox (an agent's, or a CI's), which it cannot sandbox its builds in; split at spaces |
 | `GOFLAGS` | Go's flags; `mygo build` adds the tags of its `-tags=…` to its own, such as `-tags=mygo_nowebview` for an app [without a webview](ui/windows.md#no-webview) |
 | `MYGO_INSPECTOR` | `1` keeps the [inspector of native UI](ui/inspector.md) in production builds of `mygo build`, which leave it out |
 | `MYGO_UPDATER_PRIVATE_KEY` | the secret key that signs updates, for `mygo build` |

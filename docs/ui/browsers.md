@@ -103,8 +103,9 @@ family name, and draws once the browser loads it. The clipboard's text
 comes from the system when a paste brings it: the view's own Paste
 command pastes what the app copied last.
 
-The first [`ui.Router`](navigation.md) a window mounts follows the
-browser tab's history in the URL's fragment (`#/...`).
+The first [`ui.Router`](navigation.md#browser-history) a window mounts
+follows the tab's history in the URL's fragment (`#/...`) by default,
+or in its path and query with `ui.HistoryPath`.
 
 ## Size
 
@@ -112,10 +113,8 @@ Builds for browsers leave out what package `mygo` has for web pages, which
 they do not show: its IPC, custom schemes and their HTTP, the TypeScript
 generator, and the updater, along with the JSON and cryptography they
 take. Their API stays, doing nothing: `Bind` binds nothing, events reach
-no page, `Updater.Check` reports `ErrUpdatesDisabled`. Only
-`Protocol.Handle`, `HandleFunc` and `FileServer`, which take `net/http`'s
-types, are missing, so code using them stays desktop-only
-(`//go:build !js`). The tag `mygo_noinspector`, which `mygo build` sets
+no page, `Updater.Check` reports `ErrUpdatesDisabled`, and the handlers
+of package `protocol` serve no page. The tag `mygo_noinspector`, which `mygo build` sets
 for production, leaves out the inspector of native UI too. Building for
 browsers adds nothing to desktop binaries: the browser backend is only
 compiled in `js/wasm` builds.

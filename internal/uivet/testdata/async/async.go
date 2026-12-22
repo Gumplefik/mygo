@@ -44,6 +44,10 @@ func (a *app) view() {
 			go func() {
 				ui.Refresh(user) // want `ui.Refresh in a goroutine`
 			}()
+			ui.RefreshCoalesced(user) // want `ui.RefreshCoalesced in a view's body fetches again`
+			go func() {
+				ui.RefreshCoalesced(user) // want `ui.RefreshCoalesced in a goroutine`
+			}()
 			ui.Button("Load").OnClick(func() {
 				ui.NewAsync(a.id.Get, fetchUser) // want `ui.NewAsync made in an event handler panics`
 			})
@@ -54,7 +58,35 @@ func (a *app) view() {
 	})
 }
 
+// cached shows what a cache gives, and what it sends later.
+func (a *app) cached() {
+	user, source := ui.NewAsyncSource[string]()
+	source.Resolve("Ada")
+	source.OnRetry(func() { source.SetPending() })
+	ui.Text(user)
+	ui.Dynamic(func() {
+		row, rowSource := ui.NewAsyncSource[string]()
+		rowSource.Resolve(strconv.Itoa(a.id.Get()))
+		ui.Text(row)
+	})
+	ui.Text(func() string {
+		source.Resolve("Grace")             // want `supplies an async value while a binding runs`
+		v, _ := ui.NewAsyncSource[string]() // want `ui.NewAsyncSource in a binding makes a new one`
+		return v.Get()
+	})
+	c := ui.Current()
+	go func() {
+		source.Reject(context.Canceled) // want `supplies an async value in a goroutine`
+		c.Post(func() { source.Resolve("Lin") })
+	}()
+	ui.Button("Load").OnClick(func() {
+		source.SetPending()
+		ui.NewAsyncSource[string]() // want `ui.NewAsyncSource made in an event handler panics`
+	})
+}
+
 func main() {
 	a := &app{id: ui.NewSignal(1), shown: ui.NewSignal(0)}
 	ui.View(a.view)
+	ui.View(a.cached)
 }

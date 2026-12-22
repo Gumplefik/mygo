@@ -263,6 +263,23 @@ type InsetSurface interface {
 	Insets() Insets
 }
 
+// ReservedSurface is an InsetSurface parts of whose screen the system
+// keeps, and whose bars may stand in a column at a side, as iOS's do on
+// the iPhone Duo.
+type ReservedSurface interface {
+	// Reserved is what the system keeps of the content, in DIPs.
+	Reserved() Reserved
+}
+
+// Reserved is what the system keeps of a surface, whatever its insets: where
+// the screen divides in two, as a foldable's fold half-open, which the
+// content should not cross; what it occludes, as a camera in the screen;
+// and the edge its bars stand on in a column, "left" or "right", or "".
+type Reserved struct {
+	Divisions, Occlusions []RectF
+	VerticalBar           string
+}
+
 // TouchSurface is a Surface of a touch screen, whose system has more to say
 // to fingers than pixels.
 type TouchSurface interface {
@@ -353,6 +370,9 @@ type StackScreen struct {
 	Title string
 	// HideTabs tells that the bar of tabs hides while the screen shows.
 	HideTabs bool
+	// PreventPop disables swipe-back on iOS and makes the back button
+	// report SurfaceStackPopAttempt while this screen is on top.
+	PreventPop bool
 }
 
 // PluginViewSurface is a Surface that holds native views of plugins' native
@@ -688,6 +708,9 @@ const (
 	// of StackSurface.SetStack, with its back button or a swipe: To is how
 	// many screens stay.
 	SurfaceStackPopped
+	// SurfaceStackPopAttempt reports a tap on the back button of a screen
+	// with PreventPop on iOS. ID is the screen's Key.
+	SurfaceStackPopAttempt
 	// WebViewKey reports Key with Mods, pressed in the page of WebView,
 	// which has the keyboard, and which the page left unhandled: it did
 	// not cancel it, type it into an editable element or compose with it,
@@ -765,6 +788,15 @@ type SurfaceEvent struct {
 	// as a mouse, which the content takes for Pointer Events' default.
 	Pointer  PointerKind
 	Pressure float64
+	// Time is the pointer sample's timestamp in milliseconds of the
+	// platform's monotonic clock, including fractional milliseconds,
+	// or 0 where unavailable. It is not a wall-clock timestamp.
+	Time float64
+	// TiltX and TiltY are pen angles in degrees, from -90 to 90,
+	// positive toward the right and bottom of the surface. Twist is
+	// clockwise rotation around the pen's axis, from 0 to 359 degrees.
+	// Each is 0 where the device or backend does not report it.
+	TiltX, TiltY, Twist int
 	// Width and Height are the size of a finger's contact with the
 	// touchscreen in DIPs, of TouchDown and TouchMove, where the device
 	// tells it: 0 where it does not.

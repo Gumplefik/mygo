@@ -1074,6 +1074,15 @@ func TestMaximizedRects(hwnd uintptr) (window, shown, client, monitor, work [4]i
 // from borders outside it.
 func TestSideEdges() bool { return !windows11() }
 
+// TestFrameInset reports the Windows 10 border thickness absorbed into the
+// client area of a captionless window (frameCalcSize), in pixels.
+func TestFrameInset(hwnd uintptr) int32 {
+	if w := theBackend.windows[hwnd]; w != nil {
+		return w.frameInset
+	}
+	return 0
+}
+
 // TestHitTest reports what Windows' hit test answers at a point of a
 // window, in pixels from the top-left of its client area (negative from
 // the right or the bottom): the answer of the topmost visible window
@@ -1162,6 +1171,23 @@ func TestGDIObjects() int {
 	process, _ := syscall.GetCurrentProcess()
 	n, _, _ := user32.NewProc("GetGuiResources").Call(uintptr(process), grGDIObjects)
 	return int(n)
+}
+
+// TestClickPage left-clicks (x, y), in CSS pixels, in the page of a
+// window's web view, with the mouse events of the DevTools protocol, as a
+// mouse does. It reports false for a window without a web view.
+func TestClickPage(hwnd uintptr, x, y float64) bool {
+	w := theBackend.windows[hwnd]
+	if w == nil || w.webview == 0 {
+		return false
+	}
+	w.devtools("Input.dispatchMouseEvent", fmt.Sprintf(`{"type":"mousePressed","x":%g,"y":%g,"button":"left","buttons":1,"clickCount":1}`, x, y), func(string, error) {
+		if w.closed || w.webview == 0 {
+			return
+		}
+		w.devtools("Input.dispatchMouseEvent", fmt.Sprintf(`{"type":"mouseReleased","x":%g,"y":%g,"button":"left","buttons":0,"clickCount":1}`, x, y), nil)
+	})
+	return true
 }
 
 // TestRightClickPage right-clicks (x, y), in CSS pixels, in the page of a
@@ -1289,4 +1315,55 @@ func describeWindow(hwnd, other uintptr) string {
 		return fmt.Sprintf("a window of the app (%s)", class)
 	}
 	return fmt.Sprintf("another process's (%d, %s)", pid, class)
+}
+
+// TestMenuPainted reports whether the popup menu the main thread shows
+// has been painted on the screen: whether any of it is the ink of its
+// items, which is all a menu that Windows showed without invalidating it
+// lacks. It reads the screen, what DWM composites, rather than asking the
+// menu to print itself, which would paint it. ok is false when no menu
+// shows.
+func TestMenuPainted() (painted, ok bool) {
+	popups := threadPopups()
+	if len(popups) == 0 {
+		return false, false
+	}
+	var r rect
+	if got, _, _ := procGetWindowRect.Call(popups[0], uintptr(unsafe.Pointer(&r))); got == 0 {
+		return false, false
+	}
+	w, h := r.Right-r.Left, r.Bottom-r.Top
+	if w <= 0 || h <= 0 {
+		return false, false
+	}
+	screen, _, _ := procGetDC.Call(0)
+	defer procReleaseDC.Call(0, screen)
+	dc, _, _ := procCreateCompatibleDC.Call(screen)
+	defer procDeleteDC.Call(dc)
+	bmp, _, _ := procCreateCompatibleBitmap.Call(screen, uintptr(w), uintptr(h))
+	defer procDeleteObject.Call(bmp)
+	old, _, _ := procSelectObject.Call(dc, bmp)
+	defer procSelectObject.Call(dc, old)
+	// CAPTUREBLT: with the layered windows, as a menu's is.
+	const captureBlt = 0x40000000
+	if got, _, _ := procBitBlt.Call(dc, 0, 0, uintptr(w), uintptr(h), screen, uintptr(r.Left), uintptr(r.Top), srcCopy|captureBlt); got == 0 {
+		return false, false
+	}
+	ink := theBackend.menuPalette().text
+	near := func(px uint32) bool {
+		for shift := 0; shift < 24; shift += 8 {
+			if d := int(px>>shift&0xFF) - int(ink>>shift&0xFF); d < -24 || d > 24 {
+				return false
+			}
+		}
+		return true
+	}
+	for y := range h {
+		for x := range w {
+			if px, _, _ := procGetPixel.Call(dc, uintptr(x), uintptr(y)); near(uint32(px)) {
+				return true, true
+			}
+		}
+	}
+	return false, true
 }

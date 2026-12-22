@@ -7,7 +7,7 @@ import (
 	"syscall/js"
 	"unsafe"
 
-	"github.com/egoist/mygo/internal/media"
+	"github.com/egoist/mygo/internal/scene"
 )
 
 // Context is the WebGL 2 context of a canvas, which renderers draw with
@@ -387,7 +387,7 @@ func boolInt(b bool) int32 {
 // Native into the bound texture, of its size, GPU to GPU, reporting
 // whether there was one.
 func uploadElement(native uintptr) bool {
-	el := media.ElementOf(native)
+	el := scene.ElementOf(native)
 	if el.IsUndefined() || el.Get("readyState").Int() < 2 { // HAVE_CURRENT_DATA
 		return false
 	}

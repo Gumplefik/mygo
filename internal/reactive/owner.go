@@ -1,5 +1,7 @@
 package reactive
 
+import "slices"
+
 // Owner is what memos, effects and other owners belong to: a component, a
 // branch of a Show, a row of a For. Disposing it disposes what it owns,
 // innermost and last made first, and runs its cleanups.
@@ -185,12 +187,13 @@ func (n Node) Retry() { Retry(n) }
 func Retry(nodes ...Node) {
 	seen := map[*node]bool{}
 	Batch(func() {
+		var sources []*node
 		for _, n := range nodes {
 			if n.n == nil || n.n.flags&disposed != 0 || seen[n.n] {
 				continue
 			}
 			seen[n.n] = true
-			retrySources(n.n, seen)
+			sources = appendRetrySources(sources, n.n, seen)
 			n.n.flags |= dirty
 			switch n.n.kind {
 			case kindEffect:
@@ -202,12 +205,18 @@ func Retry(nodes ...Node) {
 				}
 			}
 		}
+		// A retry can flush the queue and change the links we just walked.
+		for _, src := range sources {
+			if src.flags&disposed == 0 && src.status&errored != 0 {
+				src.self.(asyncNode).retry()
+			}
+		}
 	})
 }
 
-// retrySources has the failed sources of n ask again, each once (seen):
-// memos compute when read next, an Async fetches again.
-func retrySources(n *node, seen map[*node]bool) {
+// appendRetrySources collects the failed Asyncs n read, each once, and
+// marks failed memos to compute when read next.
+func appendRetrySources(sources []*node, n *node, seen map[*node]bool) []*node {
 	for l := n.deps; l != nil; l = l.nextDep {
 		src := l.src
 		if src.status&errored == 0 || seen[src] {
@@ -216,12 +225,13 @@ func retrySources(n *node, seen map[*node]bool) {
 		seen[src] = true
 		switch src.kind {
 		case kindAsync:
-			src.self.(asyncNode).retry()
+			sources = append(sources, src)
 		case kindMemo:
-			retrySources(src, seen)
+			sources = appendRetrySources(sources, src, seen)
 			src.flags |= dirty
 		}
 	}
+	return sources
 }
 
 // Throw gives err to the innermost owner from o up that takes errors
@@ -305,6 +315,9 @@ func fail(n *node, err any) bool {
 			continue
 		}
 		n.status &^= held
+		if n.kind == kindMemo && n.status&failed == 0 {
+			failedMemos = append(failedMemos, n)
+		}
 		n.status |= failed
 		if load != nil && load != o {
 			block(n)
@@ -328,10 +341,40 @@ func settled(n *node) {
 // recovered says that n failed no more.
 func recovered(n *node) {
 	n.status &^= failed
+	if n.kind == kindMemo {
+		failedMemos = slices.DeleteFunc(failedMemos, func(m *node) bool { return m == n })
+	}
 	if o := boundaryOf(n.owner, false); o != nil && o.bound.Recover != nil {
 		fn := o.bound.Recover
 		Untrack(func() struct{} { fn(Node{n}); return struct{}{} })
 	}
+}
+
+// failedMemos are the memos that failed in their turn of a flush.
+var failedMemos []*node
+
+// settleUnread settles the failed memos that no effect reads any more,
+// itself or through other memos: nothing would compute them again, nor
+// end their failure.
+func settleUnread() {
+	for {
+		i := slices.IndexFunc(failedMemos, func(m *node) bool { return !watched(m) })
+		if i < 0 {
+			return
+		}
+		settled(failedMemos[i])
+	}
+}
+
+// watched reports whether an effect reads memo m, itself or through other
+// memos.
+func watched(m *node) bool {
+	for l := m.subs; l != nil; l = l.nextSub {
+		if l.obs.kind != kindMemo || watched(l.obs) {
+			return true
+		}
+	}
+	return false
 }
 
 // block tells n's loading boundary that it waits for n.

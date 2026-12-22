@@ -90,6 +90,47 @@ func TestRouterSwipeBack(t *testing.T) {
 	}
 }
 
+// Disabling the edge swipe leaves other ways of going back alone.
+func TestRouterDisableEdgeSwipe(t *testing.T) {
+	withOverscroll(t, overscrollBounce)
+	r := NewRouter("/a")
+	tt := swipeTester(r)
+	defer tt.Close()
+	r.Push("/a/b")
+	tt.Advance(time.Second)
+
+	r.DisableEdgeSwipe = true
+	swipeFrom(tt, 300)
+	if tt.HasExactText("page /a") || shownX(tt, "page /a/b") != 0 {
+		t.Error("the page followed a drag from the edge")
+	}
+	tt.FingerUp(Point{300, 200})
+	if r.Path() != "/a/b" {
+		t.Fatalf("edge swipe went back to %s", r.Path())
+	}
+
+	back := r.BeginBack()
+	back.Update(0.5)
+	tt.Frame()
+	if !tt.HasExactText("page /a") {
+		t.Error("BeginBack did not show the previous page")
+	}
+	back.Cancel()
+	tt.Advance(time.Second)
+
+	tt.send(platform.SurfaceEvent{Kind: platform.SurfaceBackGesture, Text: "started"})
+	tt.send(platform.SurfaceEvent{Kind: platform.SurfaceBackGesture, Text: "progress", Scale: 0.5})
+	if !tt.HasExactText("page /a") {
+		t.Error("predictive back did not show the previous page")
+	}
+	tt.send(platform.SurfaceEvent{Kind: platform.SurfaceBackGesture, Text: "cancelled"})
+	tt.Advance(time.Second)
+	tt.Key(0, KeyBack)
+	if r.Path() != "/a" {
+		t.Errorf("after the back key: at %s", r.Path())
+	}
+}
+
 // A quick swipe goes back however short.
 func TestRouterSwipeThrown(t *testing.T) {
 	withOverscroll(t, overscrollBounce)
@@ -144,6 +185,33 @@ func TestRouterSwipePageSlide(t *testing.T) {
 	tt.Advance(time.Second)
 	if tt.HasText("page /b") || shownX(tt, "page /a") != 0 {
 		t.Errorf("gone back: %q, at %v", tt.Texts(), shownX(tt, "page /a"))
+	}
+}
+
+func TestRouteSwipeBack(t *testing.T) {
+	withOverscroll(t, overscrollBounce)
+	r := NewRouter("/home")
+	r.Transition = PageFade
+	tt := phoneTester(nil, func() {
+		r.View(func(rt *Route) {
+			if rt.Match("/detail") {
+				rt.Transition(PageSlide)
+				rt.Animation(Animation{Duration: time.Second, Ease: Linear})
+			}
+			Text(rt.Path())
+		})
+	}, 400, 400)
+	defer tt.Close()
+	r.Push("/detail")
+	tt.Advance(time.Second)
+	swipeFrom(tt, 110)
+	if x := shownX(tt, "/detail"); x != 100 {
+		t.Fatalf("following the finger at %v, want 100", x)
+	}
+	tt.FingerCancel()
+	tt.Advance(500 * time.Millisecond)
+	if x := shownX(tt, "/detail"); x < 45 || x > 55 {
+		t.Errorf("halfway back after cancelling at %v, want about 50", x)
 	}
 }
 
@@ -424,5 +492,30 @@ func TestRouterSwipeElementDirection(t *testing.T) {
 	tt2.FingerUp(Point{300, 200})
 	if r2.Path() != "/a" {
 		t.Fatalf("LTR subtree past half from left edge: at %s", r2.Path())
+	}
+}
+
+// A Tester's window follows fingers from the first one, after its view was
+// made: a Router shown before takes the swipe back too.
+func TestRouterSwipeBackFirstFinger(t *testing.T) {
+	withOverscroll(t, overscrollBounce)
+	r := NewRouter("/a")
+	tt := NewTester(func() {
+		r.View(func(rt *Route) {
+			Text("page " + rt.Path())
+			Box().Style(fillStyle)
+		})
+	}, 400, 400)
+	r.Push("/a/b")
+	tt.Advance(time.Second)
+	swipeFrom(tt, 300)
+	if v := r.views[0]; v.peek == nil {
+		t.Error("the page does not follow the first finger")
+	}
+	tt.Advance(200 * time.Millisecond)
+	tt.FingerUp(Point{300, 200})
+	tt.Advance(time.Second)
+	if r.Path() != "/a" {
+		t.Errorf("swiped back: at %s", r.Path())
 	}
 }

@@ -218,6 +218,7 @@ func TestScrollback(t *testing.T) {
 	}
 	bottom := offset()
 	tt.Wheel(100, 100, 0, -hostNotch()) // a notch of a mouse wheel up
+	tt.Advance(notchGlide)              // which glides there
 	if got := offset(); got != bottom-3 {
 		t.Errorf("after scrolling a notch up, offset = %d, want %d", got, bottom-3)
 	}
@@ -334,6 +335,39 @@ func TestScrollbarDrag(t *testing.T) {
 	}
 }
 
+// Where the desktop keeps scroll bars showing, the terminal's shows with
+// the pointer away, follows the output, and goes once the desktop hides
+// them again; a screen with no scrollback has none.
+func TestScrollbarFollowsPreference(t *testing.T) {
+	loadLib(t)
+	term, err := New(Options{Conn: newPipe()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer term.Close()
+	tt := newTester(func() { show(term) }, 400, 200)
+	shows := func(y int) bool {
+		img := tt.Image()
+		s := img.Bounds().Dx() / 400
+		return img.RGBAAt(395*s, y*s) != img.RGBAAt(380*s, y*s)
+	}
+	tt.SetPreferences(ui.Preferences{AlwaysShowScrollbars: true})
+	tt.Frame()
+	if shows(12) || shows(188) {
+		t.Error("the bar shows with no scrollback")
+	}
+	term.Feed([]byte(lines(0, 100, "line ")))
+	tt.Frame()
+	if !shows(188) || shows(12) {
+		t.Errorf("after output, the bar shows at the bottom %v and the top %v, want the bottom alone", shows(188), shows(12))
+	}
+	tt.SetPreferences(ui.Preferences{})
+	tt.Frame()
+	if shows(188) {
+		t.Error("the bar stayed once the desktop hides scroll bars")
+	}
+}
+
 // A match that wraps from a row above the viewport shows on the rows of it
 // that the viewport shows.
 func TestSearchWrappedMatch(t *testing.T) {
@@ -364,6 +398,35 @@ func TestSearchWrappedMatch(t *testing.T) {
 	want := matchSpan{y: 0, x0: 0, x1: 2, selected: true}
 	if len(term.v.matches) != 1 || term.v.matches[0] != want {
 		t.Errorf("matches show at %+v, want %+v", term.v.matches, want)
+	}
+}
+
+// A match ending in a wide character highlights both its cells, even at
+// the right edge or after wrapping to the next row.
+func TestSearchWideCharacter(t *testing.T) {
+	loadLib(t)
+	term, err := New(Options{Conn: newPipe()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer term.Close()
+	tt := newTester(func() { View(term).Style(fill) }, 400, 200)
+	cols, _ := term.Size()
+	term.Feed([]byte("x中z\r\n" + strings.Repeat("x", cols-2) + "文🙂!"))
+	for _, tc := range []struct {
+		query string
+		want  []matchSpan
+	}{
+		{"中", []matchSpan{{0, 1, 2, true}}},
+		{"中z", []matchSpan{{0, 1, 3, true}}},
+		{"文", []matchSpan{{1, cols - 2, cols - 1, true}}},
+		{"文🙂", []matchSpan{{1, cols - 2, cols - 1, true}, {2, 0, 1, true}}},
+	} {
+		term.Search(tc.query)
+		waitFor(t, tt, "search to finish", func() bool { return !term.SearchStatus().Searching })
+		if got := term.v.matches; !slices.Equal(got, tc.want) {
+			t.Errorf("search for %q shows at %+v, want %+v", tc.query, got, tc.want)
+		}
 	}
 }
 
@@ -1002,6 +1065,70 @@ func TestMenus(t *testing.T) {
 	}
 }
 
+func TestExternalEditMenu(t *testing.T) {
+	loadLib(t)
+	conn := newPipe()
+	term, err := New(Options{Conn: conn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer term.Close()
+	term.Feed([]byte("some \x1b[8mhidden\x1b[28mtext"))
+	tt := newTester(func() {
+		ui.Column().Style(fill).Children(func() {
+			ui.Button("Edit terminal").Menu(term.EditMenu)
+			View(term).Style(style.Of(style.Width(style.Fill), style.Grow(1)))
+		})
+	}, 400, 200)
+	t.Cleanup(tt.Close)
+	choose := func(item string) {
+		t.Helper()
+		if err := tt.Click("Edit terminal"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tt.ChooseMenuItem(item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Copy is disabled while nothing is selected.
+	if err := tt.Click("Edit terminal"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("Copy"); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Errorf("Copy with nothing selected: %v, want disabled", err)
+	}
+	before := tt.Image()
+	choose("Select All")
+	// The terminal shows the selection, though its view was not the
+	// menu's.
+	if bytes.Equal(tt.Image().Pix, before.Pix) {
+		t.Error("Select All from another menu left the terminal unpainted")
+	}
+	choose("Copy")
+	if got := tt.Clipboard(); got != "some hiddentext" {
+		t.Errorf("Copy copied %q", got)
+	}
+	term.SetCopyVisibleOnly(true)
+	choose("Copy")
+	if got := tt.Clipboard(); got != "some text" {
+		t.Errorf("Copy with CopyVisibleOnly copied %q", got)
+	}
+	tt.SetClipboard("pasted")
+	choose("Paste")
+	if got := conn.take(term); got != "pasted" {
+		t.Errorf("Paste sent %q", got)
+	}
+	// Once the program ended, Paste is disabled.
+	conn.Close()
+	wait.For(t, "Done", term.Done())
+	if err := tt.Click("Edit terminal"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("Paste"); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Errorf("Paste after the program ended: %v, want disabled", err)
+	}
+}
+
 func TestCopyOnSelect(t *testing.T) {
 	loadLib(t)
 	for _, on := range []CopyOnSelect{CopyOnSelectNone, CopyOnSelectClipboard} {
@@ -1096,6 +1223,115 @@ func TestSetCopyOnSelect(t *testing.T) {
 	sel(6, 10)
 	if got := tt.Clipboard(); got != "hello" {
 		t.Errorf("turned off, selecting left %q on the clipboard, want %q", got, "hello")
+	}
+}
+
+func TestTerminalContextMenu(t *testing.T) {
+	loadLib(t)
+	conn := newPipe()
+	var builds, splits int
+	term, err := New(Options{Conn: conn, ContextMenu: func(m *ui.Menu) {
+		builds++
+		if splits == 0 {
+			m.Separator()
+			m.Item("Split Right").OnClick(func() { splits++ })
+		}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer term.Close()
+	tt := newTester(func() { show(term) }, 400, 200)
+	defer tt.Close()
+	x, y := cellCenter(term, 1, 0)
+	for _, action := range []RightClickAction{RightClickIgnore, RightClickCopy, RightClickPaste, RightClickCopyOrPaste} {
+		term.SetRightClick(action)
+		tt.RightClickAt(x, y)
+		if got := tt.Menu(); got != nil || builds != 0 {
+			t.Fatalf("right-click action %d built the menu %d times, menu = %q", action, builds, got)
+		}
+	}
+
+	term.SetRightClick(RightClickContextMenu)
+	tt.RightClickAt(x, y)
+	builtins := []string{"Copy", "Paste", "Select All", "-", "Clear"}
+	if got, want := tt.Menu(), append(builtins, "-", "Split Right"); !slices.Equal(got, want) {
+		t.Fatalf("context menu = %q, want %q", got, want)
+	}
+	if splits != 0 {
+		t.Fatal("building the menu ran Split Right")
+	}
+	if err := tt.ChooseMenuItem("Split Right"); err != nil {
+		t.Fatal(err)
+	}
+	if splits != 1 {
+		t.Fatalf("Split Right ran %d times, want 1", splits)
+	}
+
+	// A program taking the mouse gets the click. Shift opens the menu
+	// again, now with no extra items or trailing separator.
+	term.Feed([]byte("\x1b[?1000h\x1b[?1006h"))
+	tt.Frame()
+	p := pt(x, y)
+	before := builds
+	tt.PressButton(p, 1, 1)
+	tt.ReleaseButton(p, 1)
+	if got := tt.Menu(); got != nil || builds != before {
+		t.Fatalf("built a menu during mouse reporting: %q", got)
+	}
+	if got := conn.take(term); got != "\x1b[<2;2;1M\x1b[<2;2;1m" {
+		t.Fatalf("a secondary click sent %q, want a press and a release", got)
+	}
+	tt.HoldModifiers(ui.Shift)
+	tt.PressButton(p, 1, 1)
+	tt.ReleaseButton(p, 1)
+	if got := tt.Menu(); !slices.Equal(got, builtins) || builds == before {
+		t.Fatalf("Shift and a secondary click built the menu %d times, got %q, want %q", builds-before, got, builtins)
+	}
+	tt.SetClipboard("again")
+	if err := tt.ChooseMenuItem("Paste"); err != nil {
+		t.Fatal(err)
+	}
+	if got := conn.take(term); got != "again" {
+		t.Errorf("the menu's Paste sent %q, want again", got)
+	}
+}
+
+func TestTerminalContextMenuRefresh(t *testing.T) {
+	loadLib(t)
+	conn := newPipe()
+	canSplit := ui.NewSignal(false)
+	splits := 0
+	term, err := New(Options{Conn: conn, ContextMenu: func(m *ui.Menu) {
+		if canSplit.Get() {
+			m.Item("Split Right").OnClick(func() { splits++ })
+		}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer term.Close()
+	tt := newTester(func() { show(term) }, 400, 200)
+	defer tt.Close()
+	tt.SetSystemMenus(false)
+	tt.RightClickAt(cellCenter(term, 1, 0))
+	if !tt.HasText("Clear") || tt.HasText("Split Right") {
+		t.Fatalf("initial menu %q", tt.Texts())
+	}
+
+	// The program starts taking the mouse while the menu is open.
+	term.Feed([]byte("\x1b[?1000h\x1b[?1006h"))
+	tt.Frame()
+	canSplit.Set(true)
+	tt.Frame()
+	if got := conn.take(term); got != "" {
+		t.Errorf("updating the menu sent %q", got)
+	}
+	if err := tt.Click("Split Right"); err != nil {
+		t.Fatal(err)
+	}
+	if splits != 1 {
+		t.Errorf("Split Right ran %d times, want 1", splits)
 	}
 }
 
@@ -1198,15 +1434,13 @@ func TestRightClickMouseTracking(t *testing.T) {
 	term.Feed([]byte("\x1b[?1000h\x1b[?1006h"))
 	tt.Frame()
 	tt.SetClipboard("paste")
-	p := pt(cellCenter(term, 1, 0))
-	tt.PressButton(p, 1, 1)
-	tt.ReleaseButton(p, 1)
+	x, y := cellCenter(term, 1, 0)
+	tt.RightClickAt(x, y)
 	if got := conn.take(term); got != "\x1b[<2;2;1M\x1b[<2;2;1m" {
 		t.Errorf("a secondary click sent %q, want a press and a release", got)
 	}
 	tt.HoldModifiers(ui.Shift)
-	tt.PressButton(p, 1, 1)
-	tt.ReleaseButton(p, 1)
+	tt.RightClickAt(x, y)
 	if got := conn.take(term); got != "paste" {
 		t.Errorf("Shift and a secondary click sent %q, want paste", got)
 	}
@@ -1649,6 +1883,12 @@ func TestFont(t *testing.T) {
 	} else if runtime.GOOS != "darwin" && thick != ink {
 		t.Errorf("thickening changed text off macOS: ink %d, else %d", thick, ink)
 	}
+	_, _, flat := render(Font{Antialiased: true})
+	if runtime.GOOS == "darwin" && flat > ink*97/100 {
+		t.Errorf("antialiased text has ink %d, else %d", flat, ink)
+	} else if runtime.GOOS != "darwin" && flat != ink {
+		t.Errorf("antialiasing changed text off macOS: ink %d, else %d", flat, ink)
+	}
 	if got := featureList([]string{"-calt", "+ss01", " cv05=2 ", "liga=0", ""}); got != "calt=0,ss01,cv05=2,liga=0" {
 		t.Errorf("features are %q", got)
 	}
@@ -1909,6 +2149,60 @@ func TestCloseKillsWhatIgnoresHangups(t *testing.T) {
 	case <-term.Done():
 	case <-time.After(time.Minute): // a hang guard: Close kills it after 2 s
 		t.Fatal("Done was not closed: the program outlived Close")
+	}
+}
+
+func TestSetLinkClickEnabled(t *testing.T) {
+	loadLib(t)
+	conn := newPipe()
+	var opened []string
+	term, err := New(Options{Conn: conn, DisableLinkClick: true, OpenLink: func(link string) bool {
+		opened = append(opened, link)
+		return true
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer term.Close()
+	term.Feed([]byte("plain text\x1b[?1000h\x1b[?1006h"))
+	tt := newTester(func() { show(term) }, 400, 200)
+	defer tt.Close()
+	x, y := cellCenter(term, 2, 0)
+	tt.HoldModifiers(ui.Cmd)
+	tt.ClickAt(x, y)
+	want := conn.take(term)
+	if want == "" {
+		t.Fatal("no mouse report over plain text")
+	}
+
+	const url = "https://example.org"
+	term.Feed([]byte("\r" + url))
+	tt.Frame()
+	checkDisabled := func() {
+		t.Helper()
+		if link, _, _ := term.HoveredLink(); link != "" || tt.Cursor() == style.CursorPointer {
+			t.Errorf("disabled link hovered: %q, cursor %v", link, tt.Cursor())
+		}
+		tt.ClickAt(x, y)
+		if got := conn.take(term); got != want {
+			t.Errorf("click over URL sent %q, want %q as over plain text", got, want)
+		}
+	}
+	checkDisabled()
+	term.SetLinkClickEnabled(true)
+	tt.Frame()
+	if link, _, _ := term.HoveredLink(); link != url || tt.Cursor() != style.CursorPointer {
+		t.Errorf("enabled link hovered: %q, cursor %v", link, tt.Cursor())
+	}
+	tt.ClickAt(x, y)
+	if got := conn.take(term); got != "" {
+		t.Errorf("opening a link sent %q", got)
+	}
+	term.SetLinkClickEnabled(false)
+	tt.Frame()
+	checkDisabled()
+	if !slices.Equal(opened, []string{url}) || len(tt.OpenedURLs()) != 0 {
+		t.Errorf("handler opened %q, system opened %q", opened, tt.OpenedURLs())
 	}
 }
 

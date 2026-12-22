@@ -93,6 +93,7 @@ playlist can check `Err` and handle an error instead of advancing normally.
 | `SetPreservesPitch(true)` | keeps the pitch at any speed, as HTML media's `preservesPitch`: speech at 1.5× in the voice it was recorded in |
 | `SetLoop(true)` | starts again at the end, without a gap |
 | `SetLoopRange(start, end)` | loops from `end` back to `start`: a tune's intro plays once, then its loop (`end` 0 is the end) |
+| `SetLoopFrames(start, end)` | sets the same range in source frames, with an exclusive `end` |
 | `SetPrimary(true)` | the output plays at this player's rate, and opens again when it changes |
 
 The setters return the player, to chain them. Volume changes, pauses and
@@ -202,6 +203,31 @@ Writing clips samples beyond -1 and 1, which a sound mixed past full scale
 has, rather than wrapping them, which would click, and a sample that is not a
 number is silence.
 
+### WAV loop markers
+
+`ReadWAVLoop` reads the sampler (`smpl`) metadata of a WAV file passed as
+an `io.ReaderAt`. It checks the chunks on both sides of the PCM data,
+leaving the reader's position as it was. It chooses the first forward,
+infinite loop at whole-frame boundaries and converts WAV's inclusive end
+to the exclusive end `SetLoopFrames` uses. A file with no matching loop
+gives two zeros.
+
+```go
+start, end, err := audio.ReadWAVLoop(file)
+if err != nil {
+	return err
+}
+music, err := audio.OpenStream(file)
+if err != nil {
+	return err
+}
+if end > start {
+	music.SetLoopFrames(start, end)
+	music.Seek(0) // discard any read-ahead from before the loop was set
+}
+music.Play()
+```
+
 ### MP4
 
 Package `audio/mp4` reads the container: a whole .m4a, or one cut into
@@ -253,10 +279,12 @@ busy. It plays in stereo, about 40 ms ahead, at the rate of the voice that
 starts it: a sound of 44.1 kHz is not resampled to 48 kHz first, and the
 system hears the rate the file has, which PipeWire and the other system
 mixers can follow. Players of other rates are resampled as they play.
-Those that play faster than the output, a sound of 88.2, 96 or 192 kHz or
-one sped up, go through a low-pass first, flat to 20 kHz and 80 dB down
-from 24 kHz, so that what they have above 24 kHz does not fold back as a
-tone you hear; it costs about 1% of a core for each such player at 96 kHz.
+Upsampling and downsampling use the same linear-phase polyphase Kaiser-Sinc
+resampler. At normal playback speed, the response is flat through 20 kHz
+at both 44.1 and 48 kHz output, with at least 115 dB of stopband
+attenuation and image rejection. Even as playback speed changes, alias
+suppression stays at 16-bit quality. The resampler allocates no memory
+on the hot path.
 
 An app that plays music and effects marks the music primary, so that the
 output takes the music's rate and the effects are mixed into it:

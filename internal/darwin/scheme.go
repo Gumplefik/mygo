@@ -4,7 +4,8 @@ package darwin
 
 import (
 	"context"
-	"net/http"
+	"io"
+	"net/textproto"
 	"strings"
 	"unsafe"
 
@@ -43,11 +44,15 @@ func registerSchemeHandler() {
 			st := &schemeTask{task: retain(task), cancel: cancel}
 			schemeTasks[task] = st
 			if w == nil || w.closed {
-				st.Respond(http.StatusServiceUnavailable, nil)
+				st.Respond(503, nil)
 				st.Finish()
 				return
 			}
-			req := readRequest(task)
+			req, status := readRequest(task)
+			if status != 0 {
+				req.BodyReservation.Release()
+				req.RejectStatus = status
+			}
 			req.Context = ctx
 			req.Responder = st
 			w.h.SchemeRequest(req)
@@ -62,42 +67,41 @@ func registerSchemeHandler() {
 	})
 }
 
-func readRequest(task id) *platform.SchemeRequest {
-	header := http.Header{}
+func readRequest(task id) (*platform.SchemeRequest, int) {
+	var status int
+	header := textproto.MIMEHeader{}
 	req := &platform.SchemeRequest{Header: header}
 	withPool(func() {
 		r := send(task, "request")
 		req.URL = goString(send(send(r, "URL"), "absoluteString"))
 		req.Method = goString(send(r, "HTTPMethod"))
 		if req.Method == "" {
-			req.Method = http.MethodGet
+			req.Method = "GET"
 		}
 		fields := send(r, "allHTTPHeaderFields")
 		for _, k := range arrayItems(send(fields, "allKeys")) {
 			header.Add(goString(k), goString(send(fields, "objectForKey:", uintptr(k))))
 		}
 		if data := send(r, "HTTPBody"); data != 0 {
-			req.Body = platform.BytesBody(goBytes(data))
+			status = req.BodyReservation.Reserve(int64(sendInt(data, "length")))
+			if status == 0 {
+				req.Body = platform.BytesBody(goBytes(data))
+			}
 		} else if stream := send(r, "HTTPBodyStream"); stream != 0 {
-			req.Body = platform.BytesBody(readStream(stream))
+			req.Body, status = readStream(stream, &req.BodyReservation)
 		}
 	})
-	return req
+	return req, status
 }
 
 // readStream drains an NSInputStream.
-func readStream(stream id) []byte {
+func readStream(stream id, budget *platform.SchemeBodyReservation) (io.ReadCloser, int) {
 	send(stream, "open")
 	defer send(stream, "close")
-	var out []byte
-	buf := make([]byte, 64<<10)
-	for {
+	return budget.Read(func(buf []byte) (int, bool, error) {
 		n := sendInt(stream, "read:maxLength:", uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-		if n <= 0 {
-			return out
-		}
-		out = append(out, buf[:n]...)
-	}
+		return n, n == 0, nil
+	})
 }
 
 func (st *schemeTask) release() {
@@ -115,7 +119,7 @@ func (st *schemeTask) release() {
 var schemeDispositions = map[string]string{}
 
 func (st *schemeTask) Respond(status int, h map[string][]string) {
-	header := http.Header(h)
+	header := textproto.MIMEHeader(h)
 	if st.stopped || st.done || st.responded {
 		return
 	}
@@ -142,7 +146,7 @@ func (st *schemeTask) Write(p []byte) {
 		return
 	}
 	if !st.responded {
-		st.Respond(http.StatusOK, nil)
+		st.Respond(200, nil)
 	}
 	withPool(func() { send(st.task, "didReceiveData:", uintptr(nsData(p))) })
 }
@@ -152,7 +156,7 @@ func (st *schemeTask) Finish() {
 		return
 	}
 	if !st.responded {
-		st.Respond(http.StatusOK, nil)
+		st.Respond(200, nil)
 	}
 	send(st.task, "didFinish")
 	st.release()

@@ -136,10 +136,11 @@ type WindowOptions struct {
 	// goes this far from the top-left corner of the window.
 	TrafficLightPosition *Point
 	// TitleBarHeight is the height of the title bar that the page of a
-	// window with a hidden title bar draws (Linux, Windows): the window
-	// controls fill it on Windows and are centered in it on Linux. Zero is
-	// 32 on Windows, as Windows 11's own title bars, and the height of the
-	// desktop's header bars on Linux.
+	// window with a hidden title bar draws: the window controls fill it on
+	// Windows and are centered in it on Linux and macOS, where
+	// TrafficLightPosition, if set, wins over it. Zero is 32 on Windows, as
+	// Windows 11's own title bars, the height of the desktop's header bars
+	// on Linux, and AppKit's own on macOS.
 	TitleBarHeight int
 	// HideWindowButtons hides the window controls of a window with a hidden
 	// title bar (TitleBarStyle), which keeps the rest of it: the shadow,
@@ -224,6 +225,11 @@ type WindowOptions struct {
 	// that marks a part of the screen never takes a click, not even
 	// between its creation and that call.
 	IgnoreMouseEvents bool
+	// ContentProtection creates the window excluded from screenshots and
+	// screen recordings, as SetContentProtection(true) does: a recording
+	// HUD or selection overlay never flashes into a capture between its
+	// creation and that call (macOS, Windows).
+	ContentProtection bool
 	// Parent makes this window a child window that stays on top of it
 	// and closes with it. It can go to any display, and stays where it is
 	// as its parent moves. On macOS it is ordered above its parent
@@ -259,7 +265,8 @@ type WindowOptions struct {
 	// the window closes and when the app quits. A window created with the
 	// same key, for example at the next launch, gets them back as long as
 	// it would show on a connected display: they override X, Y, Position,
-	// Width, Height, UseContentSize, Maximized and FullScreen.
+	// Width, Height, Maximized and FullScreen. With UseContentSize, the
+	// size limits are still the page area's.
 	// App.ClearWindowStates forgets them.
 	StateKey string
 
@@ -553,6 +560,13 @@ type Window struct {
 	contextTarget    *contextTarget
 	shownContextMenu *Menu
 	onContextMenu    listeners[func(*ContextMenuEvent)]
+	// consoleHooked tells that the window's pages get the console script,
+	// while the page has OnConsoleMessage listeners (console.go). Main
+	// thread only.
+	consoleHooked    bool
+	onConsoleMessage listeners[func(ConsoleMessage)]
+	onFileChooser    listeners[func(*FileChooser)]
+	inFileChooser    bool // main thread only: inside handleFileChooser
 	// capture is what the backend last told of the page's capture of
 	// each CaptureKind (CaptureStateChanged), so that listeners hear only
 	// changes. Main thread only.
@@ -757,6 +771,10 @@ func newWindow(opts WindowOptions, bg, tint *background, native uintptr, flyout 
 		// reaches it in between.
 		nw.SetIgnoreMouseEvents(true)
 	}
+	if opts.ContentProtection {
+		// Before the window shows, so it never appears in a capture frame.
+		nw.SetContentProtection(true)
+	}
 	if w.stateKey != "" || w.devSlot > 0 {
 		w.initState(popts)
 	}
@@ -807,6 +825,7 @@ func (w *Window) platformOptions(o *WindowOptions) *platform.WindowOptions {
 		Height:             or(o.Height, 600),
 		Center:             center,
 		UseContentSize:     o.UseContentSize,
+		ContentLimits:      o.UseContentSize,
 		MinSize:            platform.Size{Width: o.MinWidth, Height: o.MinHeight},
 		MaxSize:            platform.Size{Width: o.MaxWidth, Height: o.MaxHeight},
 		Resizable:          !o.DisableResize,
@@ -841,10 +860,11 @@ func (w *Window) platformOptions(o *WindowOptions) *platform.WindowOptions {
 		TabFocusesLinks:        !po.SafariTabFocus,
 		NoBackgroundThrottling: po.BackgroundThrottling == ThrottlingOff,
 		Autoplay:               po.Autoplay == AutoplayAllow,
+		HighRefreshRate:        po.HighRefreshRate,
 		SwipeNavigation:        po.SwipeNavigation,
 		PinchZoom:              po.PinchZoom,
 		ZoomControl:            po.ZoomControl,
-		Schemes:                Protocol.schemes(),
+		Schemes:                appSchemes(),
 		Panel:                  o.Panel,
 		PictureInPicture:       po.PictureInPicture,
 		ConsumeActivationClick: o.ConsumeActivationClick,
@@ -1024,7 +1044,7 @@ func (w *Window) close() bool {
 	if w.native == nil {
 		return true
 	}
-	e := &CloseEvent{Window: w}
+	e := &CloseEvent{Window: w, Quitting: App.quitting}
 	fire1(&w.onClose, e)
 	if e.prevented {
 		return false
@@ -1760,7 +1780,7 @@ func (w *Window) NativeHandle() uintptr { return get(w, platform.Window.Handle) 
 // "/settings?tab=1", is a page of the app's frontend: the dev server at
 // devUrl during `mygo dev`, the frontend built into the app otherwise (see
 // SetFrontend). Besides http(s) URLs, schemes registered with
-// Protocol.Handle can be used.
+// protocol.Handle (package protocol) can be used.
 func (p *Page) LoadURL(rawURL string) error {
 	if p.w.content {
 		return errNoPage
@@ -1829,7 +1849,7 @@ func (w *Window) isTrusted(rawURL string) bool {
 	switch {
 	case scheme == "about" || scheme == "file" || scheme == frontendScheme:
 		return true
-	case Protocol.IsHandled(scheme):
+	case isHandled(scheme):
 		return true
 	}
 	origin := scheme + "://" + strings.ToLower(u.Host)
@@ -2443,7 +2463,7 @@ func (w *Window) readyToShow() {
 type windowHandler struct{ w *Window }
 
 func (h *windowHandler) ShouldClose() bool {
-	e := &CloseEvent{Window: h.w}
+	e := &CloseEvent{Window: h.w, Quitting: App.quitting}
 	fire1(&h.w.onClose, e)
 	if !e.prevented {
 		h.w.closeState()
@@ -2663,7 +2683,9 @@ func (h *windowHandler) NewWindow(req platform.NewWindowRequest) platform.Window
 			return nil
 		}
 		if u, err := url.Parse(req.URL); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-			go Shell.OpenExternal(req.URL)
+			// Pass only the URL to the goroutine. Capturing Shell here
+			// keeps its entire method table in every app.
+			go func(url string) { Shell.OpenExternal(url) }(req.URL)
 		}
 		return nil
 	}

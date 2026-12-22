@@ -4,6 +4,8 @@ package ui
 
 import (
 	"fmt"
+	"maps"
+	"net/url"
 	"testing"
 	"time"
 
@@ -36,7 +38,7 @@ func automationFixture() (view func(), count *Signal[int], name *Signal[string],
 func TestAutomationKeys(t *testing.T) {
 	view, _, _, _, _ := automationFixture()
 	tt := NewTester(view, 400, 300)
-	tree := tt.Access()
+	tree := tt.accessTree()
 	keys := tt.e.automationKeys(tree)
 	byKey := map[any]string{}
 	for _, n := range tree.Nodes {
@@ -51,13 +53,44 @@ func TestAutomationKeys(t *testing.T) {
 	}
 }
 
+// TestAutomationKeysOfPointers: a row keyed by a pointer has no key, as
+// what it points to is the app's own and changes, and the row around it
+// keeps its own.
+func TestAutomationKeysOfPointers(t *testing.T) {
+	type task struct {
+		title string
+		done  bool
+	}
+	days := NewSignalFunc([]string{"monday", "tuesday"}, nil)
+	tasks := NewSignalFunc([]*task{{title: "Milk"}, {title: "Bread"}}, nil)
+	link := &url.URL{Scheme: "https", Host: "mygo.dev"}
+	tt := NewTester(func() {
+		For(days, func(d string) string { return d }, func(d string) {
+			For(tasks, func(k *task) *task { return k }, func(k *task) { Button(d + " " + k.title) })
+		})
+		Button("Open").Key(link)
+	}, 400, 300)
+	tree := tt.accessTree()
+	keys := tt.e.automationKeys(tree)
+	got := map[string]any{}
+	for _, n := range tree.Nodes {
+		if k, ok := keys[n.ID]; ok {
+			got[n.Label] = k
+		}
+	}
+	want := map[string]any{"monday Milk": "monday", "tuesday Milk": "tuesday", "Open": link}
+	if !maps.Equal(got, want) {
+		t.Errorf("keys by label: %v, want %v", got, want)
+	}
+}
+
 // TestAutomationActions: plugins/automation's actions, which come as
 // assistive technology's, press, type into, step and check elements.
 func TestAutomationActions(t *testing.T) {
 	view, count, name, level, dark := automationFixture()
 	tt := NewTester(view, 400, 300)
 	id := func(label string) uint64 {
-		for _, n := range tt.Access().Nodes {
+		for _, n := range tt.accessTree().Nodes {
 			if n.Label == label {
 				return n.ID
 			}

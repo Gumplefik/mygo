@@ -62,7 +62,7 @@ func platformDir(name string) (goos, goarch string, ok bool) {
 // directories named like theirs, which would ship to every platform.
 var (
 	osAliases   = map[string]string{"darwin": "darwin", "macos": "darwin", "mac": "darwin", "osx": "darwin", "linux": "linux", "windows": "windows", "win": "windows", "win32": "windows", "win64": "windows"}
-	archAliases = map[string]string{"x64": "amd64", "x86_64": "amd64", "aarch64": "arm64", "x86": "386", "ia32": "386", "i386": "386", "i686": "386"}
+	archAliases = map[string]string{"x64": "amd64", "x86_64": "amd64", "aarch64": "arm64", "loongarch64": "loong64", "x86": "386", "ia32": "386", "i386": "386", "i686": "386"}
 )
 
 // platformDirTypo returns the platform directory that name, an entry of the
@@ -219,6 +219,10 @@ func (c *Config) resourcesWith(goos, goarch string, natives []source, reserved .
 	if icon := c.devIcon(); icon != "" {
 		devIcon = filepath.Clean(c.path(icon))
 	}
+	devICO := ""
+	if icon := c.Windows.Icon; icon != "" {
+		devICO = filepath.Clean(c.path(devIconPath(icon)))
+	}
 	for _, e := range entries {
 		name, path := e.Name(), filepath.Join(dir, e.Name())
 		// The sweep of resources/ takes the top level as it is: a hidden
@@ -227,7 +231,7 @@ func (c *Config) resourcesWith(goos, goarch string, natives []source, reserved .
 		if hiddenName(name) || m.filter.excludes(path, isDir(path)) {
 			continue
 		}
-		if filepath.Clean(path) == devIcon {
+		if clean := filepath.Clean(path); clean == devIcon || clean == devICO {
 			continue // the development app's icon, which no app reads
 		}
 		if _, _, ok := platformDir(name); ok {

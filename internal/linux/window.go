@@ -1,4 +1,4 @@
-//go:build linux && !android && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64 || loong64)
 
 package linux
 
@@ -32,10 +32,11 @@ const (
 )
 
 type window struct {
-	b    *Backend
-	id   int
-	h    platform.WindowHandler
-	opts *platform.WindowOptions
+	schemeRequests schemeRequests
+	b              *Backend
+	id             int
+	h              platform.WindowHandler
+	opts           *platform.WindowOptions
 
 	// win is the GtkWindow, or the GtkPopover of a flyout (popover).
 	win     ptr
@@ -80,6 +81,10 @@ type window struct {
 	// WebKit zooms by over the page's own zoom, and corners the radii,
 	// in its allocation's DIPs, its drawing is cut to (webview.go).
 	pageScale float64
+	// scaleZoom is the zoom a scale change nudged a web view's page by
+	// (cbSurfaceScale), to be restored once the page has repainted at
+	// the new scale; 0 when no nudge is in flight.
+	scaleZoom float64
 	corners   [4]float64
 	// controls are the title buttons over the page of a window with a
 	// hidden title bar (titlebar.go), in an overlay with the web view.
@@ -115,6 +120,11 @@ type window struct {
 	overlay    bool
 	layerWaits bool
 
+	// grantPending holds the web view's navigations until WebKit's network
+	// process knows of its page, after the page took a web process
+	// (pagegrant.go).
+	grantPending bool
+
 	closed       bool
 	programmatic bool
 	keepAbove    bool
@@ -136,7 +146,7 @@ type window struct {
 	// until a page commits.
 	tlsRetry      string
 	canceledLoads int
-	// icon is the window's own icon, set on X11 (SetIcon).
+	// icon is the window's own icon, nil for the app's.
 	icon []byte
 
 	// x, y are where the window's frame is, as X11 last told or the app
@@ -240,6 +250,14 @@ const windowCSS = `window.mygo-transparent, window.mygo-transparent > contents {
 popover.mygo-flyout, popover.mygo-flyout > contents { background: none; padding: 0; margin: 0; border: none; box-shadow: none; border-radius: 0; }
 popover.mygo-flyout > arrow { background: none; border: none; }`
 
+// windowShapeCSS squares the corners of transparent windows, whose content
+// draws its own shape. It is a sheet of its own, at the user's priority:
+// themes and the user's gtk.css (KDE's kde_window_geometry.css is one) set
+// the border-radius of every window, rounding the top corners of a window
+// that draws its own square ones, and rules at the application's priority
+// lose to them.
+const windowShapeCSS = `window.mygo-transparent, window.mygo-transparent > contents { border-radius: 0; }`
+
 func (b *Backend) NewWindow(o *platform.WindowOptions, h platform.WindowHandler) (platform.Window, error) {
 	if !o.Surface {
 		if err := webKit(); err != nil {
@@ -247,6 +265,7 @@ func (b *Backend) NewWindow(o *platform.WindowOptions, h platform.WindowHandler)
 		}
 	}
 	styleOnce(windowCSS)
+	styleOnceAt(windowShapeCSS, priorityUser)
 	b.nextID++
 	w := &window{b: b, id: b.nextID, h: h, opts: o, autoHideMenu: o.AutoHideMenu}
 	w.x, w.y = int32(o.X), int32(o.Y)
@@ -316,7 +335,9 @@ func (b *Backend) NewWindow(o *platform.WindowOptions, h platform.WindowHandler)
 	if o.Panel {
 		w.initPanel()
 	}
-	if o.FullScreen {
+	// A layer surface is never full screen, though a state saved by an
+	// earlier version may say so (stateChanged).
+	if o.FullScreen && !w.layer {
 		gtkWindowFullscreen(w.win)
 	} else if o.Maximized {
 		gtkWindowMaximize(w.win)
@@ -422,11 +443,11 @@ func (w *window) applyGeometry() {
 }
 
 // limits returns the window's minimum and maximum sizes, 0 where it has
-// none, which a window sized by its content (UseContentSize) has for its
-// content, below its bars, as GTK 3 had for every window.
+// none, which a window with ContentLimits has for its content, below its
+// bars, as GTK 3 had for every window.
 func (w *window) limits() (minW, minH, maxW, maxH int32) {
 	minW, minH, maxW, maxH = w.minW, w.minH, w.maxW, w.maxH
-	if w.opts.UseContentSize {
+	if w.opts.ContentLimits {
 		in := w.contentInsets()
 		grow := func(v, by int32) int32 {
 			if v > 0 {
@@ -440,10 +461,10 @@ func (w *window) limits() (minW, minH, maxW, maxH int32) {
 	return minW, minH, maxW, maxH
 }
 
-// insetsChanged keeps the limits of a window sized by its content as its
-// bars come and go.
+// insetsChanged keeps the limits of a window's content (ContentLimits) as
+// its bars come and go.
 func (w *window) insetsChanged() {
-	if w.opts.UseContentSize && (w.minW > 0 || w.minH > 0 || w.maxW > 0 || w.maxH > 0) {
+	if w.opts.ContentLimits && (w.minW > 0 || w.minH > 0 || w.maxW > 0 || w.maxH > 0) {
 		w.applyGeometry()
 	}
 }
@@ -457,6 +478,7 @@ func (w *window) cleanup() {
 	}
 	w.closeWebViews()
 	w.closed = true
+	w.schemeRequests.close()
 	delete(w.b.windows, w.id)
 	w.leaveFlyout()
 	w.b.flyouts = slices.DeleteFunc(w.b.flyouts, func(x *window) bool { return x == w })
@@ -1140,9 +1162,7 @@ func (w *window) SetVisibleOnAllWorkspaces(v bool) {
 	xSetState(w.xid(), gtkWidgetGetMapped(w.win), "_NET_WM_STATE_STICKY", v)
 }
 
-// SetIcon sets the window's icon on X11 (_NET_WM_ICON). GTK 4 names icons
-// from the icon theme alone, and Wayland compositors take the app's from
-// its desktop entry.
+// SetIcon gives the window its own icon, or the app's again for nil.
 func (w *window) SetIcon(png []byte) error {
 	if png != nil {
 		if _, _, err := image.Decode(bytes.NewReader(png)); err != nil {
@@ -1150,29 +1170,63 @@ func (w *window) SetIcon(png []byte) error {
 		}
 	}
 	w.icon = png
-	if png == nil {
-		png = w.b.dockIcon
-	}
-	w.applyIcon(png)
+	w.applyIcon()
 	return nil
 }
 
-// applyIcon gives the X window an icon, or none.
-func (w *window) applyIcon(png []byte) {
-	id := w.xid()
-	if id == 0 || w.popover {
+// applyIcon runs when either icon changes and when GTK realizes the window.
+func (w *window) applyIcon() {
+	if w.popover || w.layer {
 		return
 	}
-	var img image.Image
-	if png != nil {
-		img, _, _ = image.Decode(bytes.NewReader(png))
+	png := cmpBytes(w.icon, w.b.dockIcon)
+	if w.b.onWayland {
+		if s := w.gdkSurface(); s != 0 {
+			setWaylandIcon(s, png)
+		}
+	} else if id := w.xid(); id != 0 {
+		var img image.Image
+		if png != nil {
+			img, _, _ = image.Decode(bytes.NewReader(png))
+		}
+		xSetIcon(id, img)
 	}
-	xSetIcon(id, img)
 }
 
-// applyX11Hints gives the X window what GTK 4 does not: its type, its
-// icon, the position it asks for and the size hints GDK has no field for,
-// as GDK realizes the window; hintsOnly sets only the size hints again.
+// GTK 4.20 and later send the icon over xdg-toplevel-icon-v1 when available.
+// An empty list restores the icon from the desktop entry.
+func setWaylandIcon(s ptr, png []byte) {
+	if png == nil {
+		gdkToplevelSetIconList(s, 0)
+		return
+	}
+	pix, w, h := iconPixbuf(png, 256)
+	if pix == 0 {
+		return
+	}
+	texture := gdkTextureNewForPixbuf(pix)
+	gObjectUnref(pix)
+	// A non-square buffer is a protocol error. Center the image on
+	// transparent pixels, with the stride of the whole square.
+	if w != h {
+		side := max(w, h)
+		stride := uintptr(side * 4)
+		x, y := (side-w)/2, (side-h)/2
+		pixels := make([]byte, (side*side+x)*4) // allow a full stride on the last row
+		gdkTextureDownload(texture, unsafe.Pointer(&pixels[(y*side+x)*4]), stride)
+		gObjectUnref(texture)
+		data := bytesOf(pixels[:side*side*4])
+		texture = gdkMemoryTextureNew(side, side, 0, data, stride) // premultiplied BGRA
+		gBytesUnref(data)
+	}
+	list := gListAppend(0, texture)
+	gdkToplevelSetIconList(s, list)
+	gListFree(list)
+	gObjectUnref(texture)
+}
+
+// applyX11Hints gives the X window its type, position and size hints
+// as GDK realizes it; hintsOnly sets only the size hints again.
 // GDK sets its own states, input hint and size hints anew as the window
 // maps, which x11Mapped follows.
 func (w *window) applyX11Hints(hintsOnly bool) {
@@ -1197,9 +1251,6 @@ func (w *window) applyX11Hints(hintsOnly bool) {
 	}
 	if o.Panel {
 		xSetMotifFunctions(id, mwmFuncResize|mwmFuncMove|mwmFuncClose)
-	}
-	if png := cmpBytes(w.icon, w.b.dockIcon); png != nil {
-		w.applyIcon(png)
 	}
 	if o.Center {
 		w.Center()
@@ -1345,8 +1396,14 @@ func (w *window) SetActiveAppearance(bool)        {}
 func (w *window) IgnoresMouseEvents() bool { return w.ignoreMouse }
 
 func (w *window) SetIgnoreMouseEvents(v bool) {
+	changed := w.ignoreMouse != v
 	w.ignoreMouse = v
 	w.applyInputShape()
+	// GTK can defer the new input region until the next frame. An idle
+	// layer surface may otherwise never commit the change.
+	if changed && w.layer && !w.closed {
+		gtkWidgetQueueDraw(w.win)
+	}
 }
 
 // shapesInput tells that the window has an input shape of MyGo's.
@@ -1448,7 +1505,7 @@ func (w *window) checkDragStart(x, y float64, state uint32) bool {
 	if w.layer {
 		// The compositor moves toplevels only: a layer surface follows the
 		// pointer itself.
-		w.layerMove = &layerMove{edge: -1, start: w.layerBounds()}
+		w.startLayerMove(-1)
 		return w.moveLayer(x, y, state)
 	}
 	w.beginMove()
@@ -1564,6 +1621,34 @@ func (w *window) showResizeCursor(edge int32) {
 	}
 }
 
+// pointerCrossed shows the cursor of the resize edge of a frameless window
+// the pointer enters its content on, at x, y in the widget of the motion
+// controller that saw it enter, or the content's own cursor again as it
+// leaves (entered false), on an edge or not. The cursor follows the
+// pointer's motion over the edges (edgeEvent), but a compositor need send
+// no motion with the pointer's enter or leave: KWin sends none until the
+// pointer moves again, which left the arrow on an edge the pointer came
+// onto, and the resize cursor of the edge it left by on the page as it
+// came back. Grabs' crossings count too: the edge under the pointer once
+// one ends is where it is.
+func (w *window) pointerCrossed(controller ptr, entered bool, x, y float64) {
+	if w.host != nil || !w.undecorated() {
+		return
+	}
+	edge := int32(-1)
+	if entered {
+		page := w.contentWidget()
+		if widget := gtkEventControllerGetWidget(controller); widget != 0 && widget != page {
+			var out graphenePoint
+			if gtkWidgetComputePoint(widget, page, &graphenePoint{float32(x), float32(y)}, &out) {
+				x, y = float64(out.X), float64(out.Y)
+			}
+		}
+		edge = w.resizeEdge(x, y)
+	}
+	w.showResizeCursor(edge)
+}
+
 // releaseCursor forgets the page's cursor kept to restore.
 func (w *window) releaseCursor() {
 	if w.cursor.saved != 0 {
@@ -1601,8 +1686,10 @@ func (w *window) undecorated() bool { return w.opts.Frameless || w.hiddenTitleBa
 //   - Overlays on a layer surface (initOverlay), which the compositor puts
 //     without them too, and resizes through no edges of GTK's: the page's
 //     edges resize them (moveLayer).
-//   - A hidden title bar where a tiling compositor decorates windows
-//     itself (Hyprland, Sway): it keeps what the compositor draws.
+//   - A hidden title bar where the compositor prefers server-side
+//     decorations (Hyprland, Sway, xfwl4, labwc): it keeps what the
+//     compositor draws, decided before GTK's first window hears whether
+//     the compositor tiles or stacks windows (compositorTiles).
 //   - X11, where Mutter puts its shadow around opaque undecorated windows
 //     as it composites, and where a window that decorates itself has its
 //     shadow inside its X window, which Bounds, SetBounds and the frame
@@ -1791,7 +1878,7 @@ func (w *window) edgeEvent(event ptr, typ int32) bool {
 		case w.press.button != 1:
 		case w.layer:
 			// As a move: the compositor resizes toplevels only.
-			w.layerMove = &layerMove{edge: edge, start: w.layerBounds()}
+			w.startLayerMove(edge)
 		default:
 			if s := w.gdkSurface(); s != 0 {
 				gdkToplevelBeginResize(s, edge, w.press.device, int32(w.press.button), sx, sy, w.press.time)
@@ -1832,7 +1919,7 @@ func (w *window) readDraggedFiles(drop ptr) {
 var (
 	cbCloseRequest, cbDestroy, cbActive, cbSurfaceLayout, cbToplevelState ptr
 	cbComputeSize, cbDecorationLayout, cbCloseLater, cbWebEvent           ptr
-	cbWindowRealize, cbWindowMap, cbSurfaceScale                          ptr
+	cbWindowRealize, cbWindowMap, cbSurfaceScale, cbScaleZoom             ptr
 )
 
 func field[T any](p ptr, offset uintptr) T { return *at[T](p, offset) }
@@ -1868,8 +1955,9 @@ func initWindowCallbacks() {
 			connectAfter(s, "layout", cbSurfaceLayout, data)
 			connect(s, "notify::state", cbToplevelState, data)
 			connectAfter(s, "compute-size", cbComputeSize, data)
+			w.watchCapabilities(s)
 		}
-		if s := w.gdkSurface(); s != 0 && w.surface != nil {
+		if s := w.gdkSurface(); s != 0 && (w.surface != nil || w.web != 0) {
 			connect(s, "notify::scale", cbSurfaceScale, data)
 		}
 		if w.untitled {
@@ -1883,14 +1971,37 @@ func initWindowCallbacks() {
 		}
 		w.insetsChanged() // the title bar GTK just made
 		w.applyX11Hints(false)
+		if w.icon != nil || w.b.dockIcon != nil {
+			w.applyIcon()
+		}
 		if w.shapesInput() {
 			w.applyInputShape()
 		}
 	})
 	cbSurfaceScale = purego.NewCallback(func(surface, pspec, data ptr) {
-		if w := b().window(data); w != nil && w.surface != nil {
-			w.surface.scaleChanged()
+		w := b().window(data)
+		if w == nil || w.closed {
+			return
 		}
+		if w.surface != nil {
+			w.surface.scaleChanged()
+			for _, v := range w.webViews {
+				v.nudgeZoom()
+			}
+			return
+		}
+		w.nudgeZoom()
+	})
+	// cbScaleZoom restores the zoom nudgeZoom changed once the page has
+	// painted at it, unless the zoom moved on in the meantime.
+	cbScaleZoom = purego.NewCallback(func(data ptr) int32 {
+		if w := b().window(data); w != nil && !w.closed && w.web != 0 && w.scaleZoom != 0 {
+			if webkitWebViewGetZoomLevel(w.web) == w.scaleZoom*1.001 {
+				webkitWebViewSetZoomLevel(w.web, w.scaleZoom)
+			}
+			w.scaleZoom = 0
+		}
+		return 0 // G_SOURCE_REMOVE
 	})
 	cbWindowMap = purego.NewCallback(func(widget, data ptr) {
 		w := b().window(data)
@@ -2135,6 +2246,12 @@ func (w *window) xMoved() {
 
 // stateChanged takes the window's new GdkToplevelState.
 func (w *window) stateChanged(state uint32) {
+	// gtk4-layer-shell (1.1 and later) tells GTK that every layer surface
+	// is full screen. Panels and overlays never are: their bounds are
+	// their normal bounds, which StateKey saves.
+	if w.layer {
+		state &^= stateFullscreen
+	}
 	changed := state ^ w.state
 	w.state = state
 	if changed&stateIconified != 0 {

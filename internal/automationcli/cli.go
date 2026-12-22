@@ -35,7 +35,8 @@ const usage = `usage: mygo-automation <command> [arguments] [--session name]
 
 Run "mygo-automation skills" for the guide: commands, selectors, refs, --settle.
 
-  open [--socket path]       attach a session to an app (default: $MYGO_AUTOMATION)
+  list [--json]              list running desktop apps with automation
+  open [--pid pid | --socket path]  attach a session (default: $MYGO_AUTOMATION)
   close                      end the session (the app keeps running)
   windows | window <w>       list windows | pick the one commands target
   snapshot [-i] [--full] [--json]
@@ -98,7 +99,8 @@ func Commands() []string {
 func init() {
 	pointerFlags := flagSpec{"button": true, "clicks": true, "mods": true}
 	commands = map[string]*command{
-		"open":       {flags: flagSpec{"socket": true}, noSession: true, run: (*cmd).open},
+		"list":       {flags: flagSpec{"json": false}, noSession: true, run: (*cmd).list},
+		"open":       {flags: flagSpec{"socket": true, "pid": true}, noSession: true, run: (*cmd).open},
 		"close":      {noSession: true, run: (*cmd).close},
 		"windows":    {flags: flagSpec{"json": false}, run: (*cmd).windows},
 		"window":     {run: (*cmd).window},
@@ -247,25 +249,8 @@ func (c *cmd) ok() error {
 
 // open attaches a session to the app listening on the socket.
 func (c *cmd) open() error {
-	if err := c.a.want(0, 0, "open [--socket path] [--session name]"); err != nil {
+	if err := c.a.want(0, 0, "open [--pid pid | --socket path] [--session name]"); err != nil {
 		return err
-	}
-	path := c.a.vals["socket"]
-	if path == "" {
-		path = os.Getenv("MYGO_AUTOMATION")
-	}
-	if path == "" {
-		return usagef("open needs --socket <path>: the path the app's MYGO_AUTOMATION names")
-	}
-	// A file's path is made absolute, as sessions may run elsewhere; an
-	// address (tcp:host:port) or a name in Linux's abstract namespace
-	// (@name) is no file.
-	if !strings.HasPrefix(path, "tcp:") && !strings.HasPrefix(path, "@") {
-		abs, err := filepath.Abs(path)
-		if err != nil {
-			return err
-		}
-		path = abs
 	}
 	dir, err := c.dir()
 	if err != nil {
@@ -276,7 +261,7 @@ func (c *cmd) open() error {
 	if err != nil {
 		return usagef("%v", err)
 	}
-	cl, err := dial(path, time.Now().Add(time.Minute))
+	path, cl, err := c.connect()
 	if err != nil {
 		return err
 	}
@@ -299,6 +284,38 @@ func (c *cmd) open() error {
 		fmt.Fprintln(c.stdout, windowLine(w, false))
 	}
 	return nil
+}
+
+// connect prefers an explicit selection over the environment.
+func (c *cmd) connect() (string, *client, error) {
+	path, explicit := c.a.vals["socket"]
+	if v, ok := c.a.vals["pid"]; ok {
+		if explicit {
+			return "", nil, usagef("open takes either --pid or --socket")
+		}
+		pid, err := strconv.Atoi(v)
+		if err != nil || pid <= 0 {
+			return "", nil, usagef("--pid needs a positive process ID")
+		}
+		return connectPID(pid)
+	}
+	if path == "" {
+		path = os.Getenv("MYGO_AUTOMATION")
+	}
+	if path == "" {
+		return "", nil, usagef("open needs --socket <path> or --pid <pid>: run mygo-automation list")
+	}
+	// Sessions may run elsewhere. A TCP address or an abstract socket
+	// name is already independent of the working directory.
+	if !strings.HasPrefix(path, "tcp:") && !strings.HasPrefix(path, "@") {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return "", nil, err
+		}
+		path = abs
+	}
+	cl, err := dial(path, time.Now().Add(time.Minute))
+	return path, cl, err
 }
 
 // close ends the session, leaving the app running.
@@ -552,8 +569,7 @@ func (c *cmd) resolve(sel string) (target, error) {
 	}
 	var found []string
 	for _, n := range t.Nodes {
-		var got bytes.Buffer
-		if len(n.Key) > 0 && json.Compact(&got, n.Key) == nil && bytes.Equal(got.Bytes(), want) {
+		if len(n.Key) > 0 && bytes.Equal(plainKey(n.Key), want) {
 			found = append(found, n.ID)
 		}
 	}
@@ -918,10 +934,7 @@ func (c *cmd) wait() error {
 			match = func(n *node) bool { return n.ID == id }
 		} else if k, ok := strings.CutPrefix(sel, "key="); ok {
 			want := keyJSON(k)
-			match = func(n *node) bool {
-				var got bytes.Buffer
-				return len(n.Key) > 0 && json.Compact(&got, n.Key) == nil && bytes.Equal(got.Bytes(), want)
-			}
+			match = func(n *node) bool { return len(n.Key) > 0 && bytes.Equal(plainKey(n.Key), want) }
 		} else {
 			return usagef("selector %q: write a ref (@e7), key=<key> or id=<digits>", sel)
 		}

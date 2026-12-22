@@ -91,6 +91,8 @@ type Options struct {
 	// local shells are unchanged. With Conn, the source must supply OSC 133
 	// markers and redraw its prompt on resize. A command start followed by
 	// a fresh prompt on the main screen also clears any modes the job left on.
+	// The local zsh also reports its working directory (OSC 7) for Dir and
+	// OnDirChange, at each prompt and when it changes.
 	ShellIntegration bool
 	// Conn connects the terminal to something other than a program, such
 	// as a remote shell: what the terminal reads from it shows, and what
@@ -149,6 +151,12 @@ type Options struct {
 	// OptionAsAlt makes Option on macOS the Alt key of programs (Meta),
 	// rather than the key that types accented letters and symbols.
 	OptionAsAlt bool
+	// CopyVisibleOnly copies a selection as it shows, without the text
+	// that programs conceal (SGR 8, hidden), as Markdown markers a
+	// program prints hidden, or a command hidden in a file shown with
+	// cat. By default a selection copies every character in it, as
+	// Ghostty does. SetCopyVisibleOnly changes it.
+	CopyVisibleOnly bool
 	// CopyOnSelect copies what the pointer selects as the selection
 	// ends, and what Select All selects: CopyOnSelectClipboard to the
 	// clipboard, as Ghostty's copy-on-select = clipboard. On Linux the
@@ -167,6 +175,10 @@ type Options struct {
 	// takes the mouse gets the click instead, unless Shift is held.
 	// SetRightClick changes it.
 	RightClick RightClickAction
+	// ContextMenu lets the app add items after the terminal's own.
+	// It runs on the main thread when the terminal builds its context
+	// menu, after Clear. The app can add a separator with m.Separator().
+	ContextMenu func(m *ui.Menu)
 	// MiddleClickPaste pastes the clipboard on a middle-button press
 	// through the same path as the paste keys and clears the selection.
 	// A program that takes the mouse gets the click unless Shift is held.
@@ -228,6 +240,20 @@ type Options struct {
 	// parsing, on the terminal's reader goroutine or within Feed. Calls to
 	// the terminal are safe in it.
 	OnDirChange func(dir string)
+	// OnShellStatus enables observation of OSC 133 and reports changes to
+	// ShellStatus after an output chunk has been parsed. A chunk may contain
+	// several markers. It runs unlocked on the terminal's reader goroutine
+	// or within Feed. Calls may nest or overlap, so ShellStatus may already
+	// differ from the callback's snapshot. Use OnExit or Done for the end
+	// of the session.
+	OnShellStatus func(status ShellStatus)
+	// OnProgramStatus enables OSC 7501 reports and answers queries from
+	// programs. It receives a copy of ProgramStatuses when the final set
+	// changes after a chunk of output or at session end, empty when the
+	// last record goes away. It runs unlocked as OnShellStatus does.
+	// Calls may nest or overlap, so ProgramStatuses may already differ
+	// from the callback's snapshot.
+	OnProgramStatus func(statuses []ProgramStatus)
 	// OnResize reports changes to the columns or rows returned by Size.
 	// It runs synchronously on the main thread for a view, or in the
 	// caller of Resize or ResizePixels, with the terminal unlocked.
@@ -269,6 +295,10 @@ type Options struct {
 	// it, over the view.
 	OnHoverLink func(link string, path bool, at ui.Rect)
 
+	// DisableLinkClick turns off Command+click (Control+click elsewhere)
+	// and link previews. A program tracking the mouse gets the click as
+	// it would over ordinary text. SetLinkClickEnabled changes this.
+	DisableLinkClick bool
 	// OpenLink takes what a Command+click (Control+click elsewhere)
 	// opens: a hyperlink (OSC 8), a URL printed as text, or, only with
 	// OpenLink set, a file path printed as text (absolute, ~/, ./ or ../,
@@ -279,6 +309,17 @@ type Options struct {
 	// or a URL it leaves, or every one when it is nil, opens with the
 	// system (Context.OpenURL), and a path it leaves does nothing.
 	OpenLink func(link string) bool
+	// LinkAt, when set, is asked first for the link under a cell of the
+	// viewport (col and row count viewport cells, 0 the first row shown,
+	// as Viewport counts them), on hover and on Command+click (Control
+	// elsewhere): the link it returns is what hovering underlines,
+	// HoveredLink reports and a click opens, through OpenLink for a path,
+	// or as a URL. A false ok falls back to the built-in detection
+	// (hyperlinks, URLs and printed paths). It runs on the main thread
+	// with the terminal's lock held: it must be quick, read the viewport
+	// through LinkScreen rather than the terminal's methods (which lock),
+	// and must not keep the screen after returning.
+	LinkAt func(screen LinkScreen, col, row int) (Link, bool)
 	// OnPaste sees a paste of the clipboard (ActionPaste's keys, a Paste
 	// menu item, a secondary click with RightClickPaste) before the
 	// program gets it, on the main thread, with every format the
@@ -312,6 +353,16 @@ type Options struct {
 	// whose history lives at the other end, as a remote multiplexer
 	// streaming only its screen.
 	OnScroll func(rows int) bool
+	// OnNearTop is called on the main thread, as a frame builds, when the
+	// view, scrolled into the scrollback, comes within a screen of its
+	// top, and again at each row it moves to there. A Conn whose history
+	// lives at the other end, as a server that sent only the last rows,
+	// can then fetch older rows and add them with PrependHistory, which
+	// moves the view out of reach of the top again. Once the scrollback
+	// holds as much as Scrollback lets it, which a PrependHistory adding
+	// fewer rows than it was given tells, OnNearTop is not called again.
+	// It must not block.
+	OnNearTop func()
 	// OnZoom sees a zoom, on the main thread: the wheel with Control held
 	// (Command on macOS), before OnScroll and a program that takes the
 	// mouse, or a key bound to a font size action. It reports whether it
@@ -441,7 +492,7 @@ type RightClickAction int
 
 const (
 	// RightClickContextMenu shows the context menu: Copy, Paste, Select
-	// All and Clear.
+	// All, Clear and any items added by Options.ContextMenu.
 	RightClickContextMenu RightClickAction = iota
 	// RightClickPaste lets go of the selection and pastes.
 	RightClickPaste
@@ -571,6 +622,16 @@ type Terminal struct {
 	// ClipboardForward: whether each is of the primary selection. The
 	// first Mirror to frame takes them, as one terminal answers a read.
 	clipForward []bool
+	// prep is what changed the emulator while PrependHistory builds the
+	// one that replaces it, to change that one alike; pmu has one
+	// PrependHistory build at a time. rebuilt tells the next paint that
+	// the emulator was replaced, whose rows it draws again; historyFull
+	// that a PrependHistory found the scrollback at its limit, which stops
+	// OnNearTop.
+	prep        *prepending
+	pmu         sync.Mutex
+	rebuilt     bool
+	historyFull bool
 	// mirrors are the terminal's Mirrors, each of which passes on what
 	// programs copy.
 	mirrors []*Mirror
@@ -612,6 +673,7 @@ type Terminal struct {
 	// program's synchronized update (mode 2026) holds.
 	rmu       sync.Mutex
 	rs        *vt.RenderState
+	rsStale   bool // rs needs a full copy (mu and rmu; see shareDirty)
 	held      bool
 	heldSince time.Time
 
@@ -643,70 +705,34 @@ type events struct {
 	notify [][2]string
 }
 
+func validatePlatformOptions(goos string, opts Options) error {
+	if (goos == "android" || goos == "ios") && opts.Conn == nil {
+		return errors.New("terminal: mobile platforms require Options.Conn (no local PTY)")
+	}
+	return nil
+}
+
 // New makes a terminal running opts.Command, or connected to opts.Conn.
 // The program starts once a view shows the terminal, at the size of the
 // view, or half a second later at 80×24 when none does.
 func New(opts Options) (*Terminal, error) {
+	if err := validatePlatformOptions(runtime.GOOS, opts); err != nil {
+		return nil, err
+	}
 	if err := Load(); err != nil {
 		return nil, err
 	}
 	opts.Font.Features = append([]string(nil), opts.Font.Features...)
 	t := &Terminal{opts: opts, done: make(chan struct{})}
+	if opts.OnProgramStatus != nil {
+		t.prompt.programs = &programTracker{}
+	}
 	t.binds = keybinds(&opts)
 	t.size = gridSize{80, 24, 8, 16}
 	var err error
-	t.term, err = vt.NewTerminal(80, 24, vt.Effects{
-		WritePTY: func(p []byte) {
-			if !t.replying {
-				t.in.push(append([]byte(nil), p...))
-				return
-			}
-			t.replying = false
-			t.sendReply(p)
-		},
-		Bell:         func() { t.events.bells++ },
-		TitleChanged: func() { t.events.title = true },
-		RenderHold:   t.renderHold,
-		Clipboard: func(text string, primary bool) bool {
-			if primary || t.opts.NoClipboardWrite {
-				return false
-			}
-			t.clipOut = queue(t.clipOut, text)
-			for _, m := range t.mirrors {
-				m.clipOut = queue(m.clipOut, text)
-			}
-			t.redraw()
-			return true
-		},
-		ClipboardRead: t.clipboardRead,
-		Size:          func() (int, int, int, int) { return t.size.cols, t.size.rows, t.size.cellW, t.size.cellH },
-		Dark:          func() bool { return t.curTheme == nil || t.curTheme.dark() },
-		Notify: func(title, body string) {
-			t.events.notify = append(t.events.notify, [2]string{title, body})
-		},
-	})
-	if err != nil {
+	if t.term, err = t.newVT(80, 24, nil); err != nil {
 		return nil, err
 	}
-	t.term.SetTerminfoName("xterm-256color")
-	switch {
-	case opts.ImageLimit == 0:
-		t.term.SetImageLimit(320 << 20)
-	case opts.ImageLimit > 0:
-		t.term.SetImageLimit(uint64(opts.ImageLimit))
-	}
-	// Grapheme clusters take the cells of their width, as in Ghostty:
-	// emoji with modifiers and joined emoji take two.
-	t.term.SetModeDefault(vt.ModeGraphemes, true)
-	switch {
-	case opts.Scrollback < 0:
-		t.term.SetScrollback(0)
-	case opts.Scrollback > 0:
-		t.term.SetScrollback(opts.Scrollback)
-	default:
-		t.term.SetScrollback(10 << 20)
-	}
-	t.term.SetDefaultCursor(vtCursor(opts.Cursor), !opts.NoBlink)
 	if t.rs, err = vt.NewRenderState(); err != nil {
 		t.term.Free()
 		return nil, err
@@ -718,7 +744,7 @@ func New(opts Options) (*Terminal, error) {
 		t.src = opts.Conn
 		t.quoting = quotingFor(runtime.GOOS, "")
 		if opts.ShellIntegration {
-			t.term.Write([]byte(promptRedraw))
+			t.vtWrite([]byte(promptRedraw))
 		}
 		t.run()
 		return t, nil
@@ -742,15 +768,10 @@ func New(opts Options) (*Terminal, error) {
 			t.term.Free()
 			return nil, err
 		}
-		t.term.Write([]byte(promptRedraw))
+		t.vtWrite([]byte(promptRedraw))
 	} else {
 		// Other shells may not redraw their prompts: theirs stay.
 		t.opts.ShellIntegration = false
-	}
-	if runtime.GOOS == "windows" {
-		// ConPTY keeps a screen of its own, which a resize pulling rows
-		// back from the scrollback would disagree with.
-		t.term.SetResizePullBack(false)
 	}
 	// The program starts once a view knows the size of the screen, so
 	// that it draws its first screen at that size; a terminal no view
@@ -765,6 +786,117 @@ func New(opts Options) (*Terminal, error) {
 	})
 	t.mu.Unlock()
 	return t, nil
+}
+
+// quietVT is what an emulator PrependHistory builds answers with while it
+// is not the terminal's yet: the size and the colors of when it began.
+// Until it is, the emulator asks nothing of the terminal, which the one
+// that shows did already: it writes no replies, rings no bell and leaves
+// t.events, the clipboard and the render hold alone.
+type quietVT struct {
+	on   bool
+	size gridSize
+	dark bool
+}
+
+// newVT makes an emulator with the terminal's settings and effects, of cols
+// by rows cells; with quiet, one that asks nothing of the terminal while
+// quiet.on (see quietVT). Without quiet, t.mu is held or the terminal is
+// new; with it, quiet.on is set before the first write.
+func (t *Terminal) newVT(cols, rows int, quiet *quietVT) (*vt.Terminal, error) {
+	q := func() bool { return quiet != nil && quiet.on }
+	term, err := vt.NewTerminal(cols, rows, vt.Effects{
+		WritePTY: func(p []byte) {
+			if q() {
+				return
+			}
+			if !t.replying {
+				t.in.push(append([]byte(nil), p...))
+				return
+			}
+			t.replying = false
+			t.sendReply(p)
+		},
+		Bell: func() {
+			if !q() {
+				t.events.bells++
+			}
+		},
+		TitleChanged: func() {
+			if !q() {
+				t.events.title = true
+			}
+		},
+		RenderHold: func(held bool) {
+			if !q() {
+				t.renderHold(held)
+			}
+		},
+		Clipboard: func(text string, primary bool) bool {
+			if q() || primary || t.opts.NoClipboardWrite {
+				return false
+			}
+			t.clipOut = queue(t.clipOut, text)
+			for _, m := range t.mirrors {
+				m.clipOut = queue(m.clipOut, text)
+			}
+			t.redraw()
+			return true
+		},
+		ClipboardRead: func(req vt.ClipboardRead) (vt.ClipboardReply, vt.ClipboardAnswer) {
+			if q() {
+				return vt.ClipboardReply{}, vt.ClipboardRefused
+			}
+			return t.clipboardRead(req)
+		},
+		Size: func() (int, int, int, int) {
+			s := t.size
+			if q() {
+				s = quiet.size
+			}
+			return s.cols, s.rows, s.cellW, s.cellH
+		},
+		Dark: func() bool {
+			if q() {
+				return quiet.dark
+			}
+			return t.curTheme == nil || t.curTheme.dark()
+		},
+		Notify: func(title, body string) {
+			if !q() {
+				t.events.notify = append(t.events.notify, [2]string{title, body})
+			}
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	opts := &t.opts
+	term.SetTerminfoName("xterm-256color")
+	switch {
+	case opts.ImageLimit == 0:
+		term.SetImageLimit(320 << 20)
+	case opts.ImageLimit > 0:
+		term.SetImageLimit(uint64(opts.ImageLimit))
+	}
+	// Grapheme clusters take the cells of their width, as in Ghostty:
+	// emoji with modifiers and joined emoji take two.
+	term.SetModeDefault(vt.ModeGraphemes, true)
+	switch {
+	case opts.Scrollback < 0:
+		term.SetScrollback(0)
+	case opts.Scrollback > 0:
+		term.SetScrollback(opts.Scrollback)
+	default:
+		term.SetScrollback(10 << 20)
+	}
+	term.SetDefaultCursor(vtCursor(opts.Cursor), !opts.NoBlink)
+	if runtime.GOOS == "windows" {
+		// ConPTY keeps a screen of its own, which a resize pulling rows
+		// back from the scrollback would disagree with.
+		term.SetResizePullBack(false)
+	}
+	return term, nil
 }
 
 // run reads the output and writes the input of the program, or Conn.
@@ -891,32 +1023,48 @@ func (t *Terminal) write(p []byte) {
 	var ev events
 	var title string
 	var dir string
+	var oldShell, shell ShellStatus
+	var programVersion uint64
 	onDirChange := t.opts.OnDirChange
+	onShellStatus := t.opts.OnShellStatus
 	if t.term != nil {
 		t.resetLeftModes()
 		if runtime.GOOS == "windows" {
 			t.input.track(p)
 		}
-		if t.opts.ShellIntegration {
+		if t.opts.ShellIntegration || onShellStatus != nil || t.prompt.programs != nil {
+			oldShell = t.prompt.status
 			var resume func(int) bool
 			written := 0
-			if t.opts.Conn != nil {
+			writeThrough := func(end int) {
+				t.vtWrite(p[written:end])
+				written = end
+			}
+			if t.opts.ShellIntegration && t.opts.Conn != nil {
 				resume = func(end int) bool {
 					// Apply the reset at the mark in the stream. The output
 					// after it can set modes of its own in the same read.
-					t.term.Write(p[written:end])
-					written = end
+					writeThrough(end)
 					if t.term.AltScreen() {
 						return false
 					}
-					t.term.Write([]byte(leftModes))
+					t.vtWrite([]byte(leftModes))
 					return true
 				}
 			}
-			t.prompt.feed(p, resume)
+			t.prompt.feed(p, resume, func(end int) {
+				// Device attributes and other replies must stay in order
+				// on either side of a program's query.
+				writeThrough(end)
+				t.in.push([]byte(programReply))
+			})
+			if t.prompt.programs != nil {
+				programVersion = t.prompt.programs.changes()
+			}
+			shell = t.prompt.status
 			p = p[written:]
 		}
-		t.term.Write(p)
+		t.vtWrite(p)
 		if onDirChange != nil {
 			// Compared with the last one reported, not the one before this
 			// chunk, so that a directory cleared and set again is no change.
@@ -933,6 +1081,12 @@ func (t *Terminal) write(p []byte) {
 	t.fire(ev, title)
 	if dir != "" {
 		onDirChange(dir)
+	}
+	if onShellStatus != nil && shell != oldShell {
+		onShellStatus(shell)
+	}
+	if programVersion != 0 {
+		t.notifyProgramStatus(programVersion)
 	}
 	t.redraw()
 }
@@ -957,7 +1111,7 @@ func (t *Terminal) resetLeftModes() {
 		return
 	}
 	if fg != t.fg && fg == t.proc.Pid() && t.fg != 0 {
-		t.term.Write([]byte(leftModes))
+		t.vtWrite([]byte(leftModes))
 	}
 	t.fg = fg
 }
@@ -998,7 +1152,7 @@ func (t *Terminal) ended() {
 		if x, _ := t.term.Cursor(); x > 0 {
 			msg = "\r\n" + msg
 		}
-		t.term.Write([]byte("\x1b[0;2m" + msg + "\x1b[0m"))
+		t.vtWrite([]byte("\x1b[0;2m" + msg + "\x1b[0m"))
 	}
 	t.mu.Unlock()
 	t.finish()
@@ -1009,6 +1163,15 @@ func (t *Terminal) finish() {
 	t.doneOnce.Do(func() {
 		if t.shellDir != "" {
 			os.RemoveAll(t.shellDir)
+		}
+		if programs := t.prompt.programs; programs != nil {
+			t.mu.Lock()
+			programs.expire()
+			version := programs.changes()
+			t.mu.Unlock()
+			if version != 0 {
+				t.notifyProgramStatus(version)
+			}
 		}
 		close(t.done)
 		t.in.close()
@@ -1027,6 +1190,21 @@ func (t *Terminal) Done() <-chan struct{} { return t.done }
 // could not start.
 func (t *Terminal) ExitCode() int { return int(t.code.Load()) }
 
+// ShellStatus returns the last OSC 133 status reported by the shell.
+// Set OnShellStatus to track the markers of any shell; ShellIntegration
+// alone tracks a local zsh or a Conn. The zero status means no activity was
+// reported. Use Done to check whether the terminal's session ended. A
+// terminal fed by a Mirror gets the markers of its drawing, not the
+// shell's: read the status of the terminal the Mirror is of.
+func (t *Terminal) ShellStatus() ShellStatus {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.opts.ShellIntegration && t.opts.OnShellStatus == nil {
+		return ShellStatus{}
+	}
+	return t.prompt.status
+}
+
 // Title returns the title the program set (OSC 0, OSC 2).
 func (t *Terminal) Title() string {
 	t.mu.Lock()
@@ -1037,8 +1215,8 @@ func (t *Terminal) Title() string {
 	return t.term.Title()
 }
 
-// Dir returns the working directory the shell reported (OSC 7, which the
-// shells of macOS report), or "".
+// Dir returns the working directory the shell reported (OSC 7, which zsh
+// reports with ShellIntegration), or "".
 func (t *Terminal) Dir() string {
 	t.mu.Lock()
 	pwd := ""
@@ -1097,6 +1275,15 @@ func (t *Terminal) SetRightClick(action RightClickAction) {
 	t.mu.Lock()
 	t.opts.RightClick = action
 	t.mu.Unlock()
+}
+
+// SetLinkClickEnabled enables or disables link clicks and previews.
+// They start enabled unless Options.DisableLinkClick is set.
+func (t *Terminal) SetLinkClickEnabled(enabled bool) {
+	t.mu.Lock()
+	t.opts.DisableLinkClick = !enabled
+	t.mu.Unlock()
+	t.redraw()
 }
 
 // SetScrollMultiplier changes how far the wheel and the touchpad scroll,
@@ -1171,6 +1358,14 @@ func (t *Terminal) Text() string {
 	return t.term.Text()
 }
 
+// SetCopyVisibleOnly sets whether copying a selection leaves out the
+// text programs conceal (Options.CopyVisibleOnly), in a running terminal.
+func (t *Terminal) SetCopyVisibleOnly(visible bool) {
+	t.mu.Lock()
+	t.opts.CopyVisibleOnly = visible
+	t.mu.Unlock()
+}
+
 // Resize sets the size of the screen in cells, for a terminal no view
 // shows, as one a server keeps for a session while no window does: a view
 // sets the size of the terminal it shows.
@@ -1243,7 +1438,7 @@ func (t *Terminal) ClearScreen() bool {
 	}
 	// Under the lock, so that no output comes between the cursor read and
 	// the rows deleted.
-	t.term.Write([]byte(seq))
+	t.vtWrite([]byte(seq))
 	proc := t.proc
 	t.mu.Unlock()
 	if proc != nil {
@@ -1414,11 +1609,11 @@ func (t *Terminal) resize(s gridSize) func(int, int) {
 		if rows == t.size.rows {
 			rows++
 		}
-		t.term.Resize(t.size.cols, rows, s.cellW, s.cellH)
+		t.vtResize(t.size.cols, rows, s.cellW, s.cellH)
 	}
 	changed := s.cols != t.size.cols || s.rows != t.size.rows
 	t.size = s
-	t.term.Resize(s.cols, s.rows, s.cellW, s.cellH)
+	t.vtResize(s.cols, s.rows, s.cellW, s.cellH)
 	switch src := t.src.(type) {
 	case *pty.PTY:
 		src.Resize(s.cols, s.rows, s.cols*s.cellW, s.rows*s.cellH)
@@ -1445,7 +1640,7 @@ func (t *Terminal) viewResize(s gridSize) func(int, int) {
 	}
 	if s.cellW != t.size.cellW || s.cellH != t.size.cellH {
 		t.size.cellW, t.size.cellH = s.cellW, s.cellH
-		t.term.Resize(t.size.cols, t.size.rows, s.cellW, s.cellH)
+		t.vtResize(t.size.cols, t.size.rows, s.cellW, s.cellH)
 	}
 	// New metrics are asked for too: the other end needs the cells' size
 	// in pixels.
@@ -1456,12 +1651,44 @@ func (t *Terminal) viewResize(s gridSize) func(int, int) {
 	return nil
 }
 
+// shareDirty is called with t.mu held before a render state of its own
+// reads the terminal (History, a Mirror's frame). The first render state
+// to update takes the rows the terminal marked changed, and the view's
+// would miss them: it takes them now, or, while a synchronized update
+// holds its frame, copies the terminal whole on its next update.
+func (t *Terminal) shareDirty() {
+	t.rmu.Lock()
+	defer t.rmu.Unlock()
+	switch {
+	case t.rs == nil:
+	case t.held || t.rsStale:
+		t.rsStale = true
+	default:
+		t.rs.Update(t.term)
+	}
+}
+
+// stateForUpdate returns the view's render state with mu and rmu held: a
+// new one, which copies the terminal whole, when another render state
+// took the rows it needed while a synchronized update held its frame,
+// kept until now as that frame showed.
+func (t *Terminal) stateForUpdate() *vt.RenderState {
+	if t.rsStale {
+		if rs, err := vt.NewRenderState(); err == nil {
+			t.rs.Free()
+			t.rs = rs
+			t.rsStale = false
+		}
+	}
+	return t.rs
+}
+
 // renderHold starts or ends a program's synchronized update, during which
 // frames show the screen as it was when it started; t.mu is held.
 func (t *Terminal) renderHold(held bool) {
 	t.rmu.Lock()
 	if held && t.rs != nil {
-		t.rs.Update(t.term)
+		t.stateForUpdate().Update(t.term)
 		t.heldSince = time.Now()
 	}
 	t.held = held

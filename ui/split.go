@@ -18,6 +18,11 @@ type SplitLimits struct {
 	SecondMin, SecondMax float32
 }
 
+// clamped returns l with no limit under zero, which is none.
+func (l SplitLimits) clamped() SplitLimits {
+	return SplitLimits{FirstMin: max(l.FirstMin, 0), FirstMax: max(l.FirstMax, 0), SecondMin: max(l.SecondMin, 0), SecondMax: max(l.SecondMax, 0)}
+}
+
 // swapped returns l with its panes' limits swapped.
 func (l SplitLimits) swapped() SplitLimits {
 	return SplitLimits{FirstMin: l.SecondMin, FirstMax: l.SecondMax, SecondMin: l.FirstMin, SecondMax: l.FirstMax}
@@ -63,8 +68,10 @@ type splitState struct {
 	second                bool
 	gap                   float32
 	gapSet                bool
+	handle                float32
 	collapsed             bool
 	lim                   SplitLimits
+	limFn                 func(room float32) SplitLimits
 	reset                 float32
 	resetSet              bool
 	dragFrom, dragPointer float32
@@ -75,8 +82,8 @@ type splitState struct {
 	room float32
 }
 
-// The room every pane keeps, the handle's thickness, and how far an
-// arrow moves the divider.
+// The room every pane keeps, the handle's thickness unless Handle sets
+// another, and how far an arrow moves the divider.
 const (
 	splitMinPane = 40
 	splitGrip    = 6
@@ -91,8 +98,8 @@ const (
 // double click on the divider put first back at a size the app chooses,
 // and Second makes size the width of second instead, as a panel at the
 // end of a window takes. Gap spaces the panes apart without drawing the
-// divider's line, and Limits gives either pane a minimum and a maximum
-// size; Collapsed hides first, and the divider, while second takes all
+// divider's line, and Limits and LimitsFunc give either pane a minimum and
+// a maximum size; Collapsed hides first, and the divider, while second takes all
 // the room. Dragging the divider lays out the two panes, and what in them
 // follows their size.
 //
@@ -182,14 +189,51 @@ func (sp *SplitElement) Gap(v float32) *SplitElement {
 	return sp
 }
 
+// Handle sets how thick the divider's handle is, in DIPs: the band the
+// pointer drags it by, centered on it, over either pane. It is 6 DIPs
+// when zero, or the gap when that is thicker; the panes keep their room.
+// Assistive technology reads the divider where its handle is.
+//
+//	ui.Split(width, sidebar, content).Handle(12)
+func (sp *SplitElement) Handle(v float32) *SplitElement {
+	sp.s.handle = max(v, 0)
+	sp.s.layout()
+	return sp
+}
+
+// gripSize returns how thick the divider's handle is.
+func (s *splitState) gripSize() float32 {
+	g := float32(splitGrip)
+	if s.handle > 0 {
+		g = s.handle
+	}
+	return max(g, s.gap)
+}
+
 // Limits gives the panes a minimum and a maximum size, in DIPs: the
 // divider stops where a pane would leave its limits, as it stops 40 DIPs
 // from either edge, both as the user drags it and as the arrows move it,
 // and the panes keep within them as the room changes.
 func (sp *SplitElement) Limits(l SplitLimits) *SplitElement {
-	l.FirstMin, l.FirstMax = max(l.FirstMin, 0), max(l.FirstMax, 0)
-	l.SecondMin, l.SecondMax = max(l.SecondMin, 0), max(l.SecondMax, 0)
-	sp.s.lim = l
+	sp.s.lim, sp.s.limFn = l.clamped(), nil
+	sp.s.layout()
+	return sp
+}
+
+// LimitsFunc gives the panes limits that depend on the room: fn returns
+// them for room, the DIPs the panes and the divider share along the split,
+// as the split is laid out, so that they hold from its first frame and as
+// the room changes, as Limits' would. It runs as the divider moves too:
+// keep it a computation of room. After what else it reads changes, call
+// LimitsFunc again, as in an Effect. Of Limits and LimitsFunc, the last
+// called decides, and a nil fn sets no limits.
+//
+//	// The first pane takes a fifth of the room at most.
+//	sp.LimitsFunc(func(room float32) ui.SplitLimits {
+//		return ui.SplitLimits{FirstMax: room / 5}
+//	})
+func (sp *SplitElement) LimitsFunc(fn func(room float32) SplitLimits) *SplitElement {
+	sp.s.lim, sp.s.limFn = SplitLimits{}, fn
 	sp.s.layout()
 	return sp
 }
@@ -230,10 +274,16 @@ func split(c *Context, size *Signal[float32], first, second func(), vertical, pe
 			s.grip = grip.id
 			grip.OnHover(func(in bool) { s.hovered.Set(in) })
 			grip.OnPointer(s.pointer)
+			// A finger moving along the divider's axis drags it rather
+			// than a draggable ancestor.
+			e.touchOf(grip.id).drags = panX
+			if vertical {
+				e.touchOf(grip.id).drags = panY
+			}
 		})
 		s.b = c.add(kindBox).baseStyle(style.Overflow(style.Clip)).Children(second).id
 		div.OnKey(s.key)
-		div.Access(s.access)
+		div.access(s.access)
 		div.Draw(func(p *Painter, r Rect) {
 			if room := s.total(); room != s.room {
 				// The range assistive technology reads is the room's.
@@ -270,7 +320,7 @@ func (s *splitState) access(n *platform.AccessNode) {
 	n.Min, n.Max, n.Now, n.Step = float64(lo), float64(hi), float64(at), splitStep
 	n.Value = strconv.FormatFloat(float64(at), 'f', 0, 64)
 	// It is where the pointer drags it, its handle, as thin as it is.
-	if grip := float64(max(splitGrip, gap)); s.vertical && n.Bounds.H < grip {
+	if grip := float64(s.gripSize()); s.vertical && n.Bounds.H < grip {
 		n.Bounds.Y -= (grip - n.Bounds.H) / 2
 		n.Bounds.H = grip
 	} else if !s.vertical && n.Bounds.W < grip {
@@ -284,12 +334,16 @@ func (s *splitState) access(n *platform.AccessNode) {
 func (s *splitState) lineShown() bool { return s.dragging || s.hovered.Peek() }
 
 // limits returns the split's limits with the pane its size measures
-// first.
+// first, in the room it has where they depend on it (LimitsFunc).
 func (s *splitState) limits() SplitLimits {
-	if s.second {
-		return s.lim.swapped()
+	l := s.lim
+	if s.limFn != nil {
+		l = s.limFn(max(s.total(), 0)).clamped()
 	}
-	return s.lim
+	if s.second {
+		return l.swapped()
+	}
+	return l
 }
 
 // total returns the room the panes share, as last laid out.
@@ -452,9 +506,11 @@ func (s *splitState) key(k KeyEvent) bool {
 // double click.
 func (s *splitState) pointer(ev PointerEvent) {
 	e := s.e
-	along := ev.Window.X
+	// Where the panes are laid out, under the poses around them.
+	at := e.unpose(s.box, ev.Window)
+	along := at.X
 	if s.vertical {
-		along = ev.Window.Y
+		along = at.Y
 	}
 	if ev.Button != 0 && (ev.Kind == PointerPress || ev.Kind == PointerMove) {
 		return
@@ -494,7 +550,7 @@ func (s *splitState) pointer(ev PointerEvent) {
 // back by half the DIPs it is thicker than the divider, which a length
 // can't be.
 func (s *splitState) placeGrip() {
-	grip := max(float32(splitGrip), s.gap)
+	grip := s.gripSize()
 	back := (s.gap - grip) / 2
 	st := style.Of(style.Position(style.Absolute), style.Left(0), style.Width(grip), style.Top(0), style.Bottom(0), style.X(back), style.Cursor(style.CursorResizeEW))
 	if s.vertical {

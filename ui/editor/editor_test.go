@@ -605,6 +605,52 @@ func TestCodeEditorKeepScrollbars(t *testing.T) {
 	}
 }
 
+// TestCodeEditorScrollbarMaxLengthRatioAndPreference verifies that
+// MaxLengthRatio caps the editor's scrollbar thumb with accurate drag
+// roundtrip, and that AlwaysShowScrollbars shows the thumb with the pointer
+// away unless NoScrollbars hides it.
+func TestCodeEditorScrollbarMaxLengthRatioAndPreference(t *testing.T) {
+	b := scrollbar{
+		Box: ui.Rect{W: 100, H: 204}, View: 200, Content: 210,
+		Style: ScrollbarStyle{MinLength: 24, MaxLengthRatio: 0.4},
+	}
+	if start, length := b.Thumb(); start != 2 || length != 80 {
+		t.Fatalf("capped editor thumb: start=%v length=%v, want 2, 80", start, length)
+	}
+	b.Offset = 5
+	start, _ := b.Thumb()
+	if got := b.OffsetAt(start); got < 4.99 || got > 5.01 {
+		t.Errorf("editor capped OffsetAt(Thumb()) = %v, want 5", got)
+	}
+
+	ct := newEditorTest(t, "go", "|package main\n\nfunc main() {}\n")
+	bar := func() []uint32 {
+		img := ct.tt.Image()
+		s := img.Bounds().Dx() / 600
+		var px []uint32
+		for y := 0; y < 400*s; y++ {
+			for x := (600 - scrollbarWidth) * s; x < 600*s; x++ {
+				c := img.RGBAAt(x, y)
+				px = append(px, uint32(c.R)<<24|uint32(c.G)<<16|uint32(c.B)<<8|uint32(c.A))
+			}
+		}
+		return px
+	}
+	ct.tt.Move(-10, -10)
+	ct.tt.Frame()
+	none := bar()
+	ct.tt.SetPreferences(ui.Preferences{AlwaysShowScrollbars: true})
+	ct.tt.Frame()
+	if slices.Equal(bar(), none) {
+		t.Fatal("AlwaysShowScrollbars did not show the editor's thumb with pointer away")
+	}
+	ct.st.NoScrollbars = true
+	ct.tt.Frame()
+	if !slices.Equal(bar(), none) {
+		t.Fatal("NoScrollbars painted a bar under AlwaysShowScrollbars")
+	}
+}
+
 func TestCodeEditorMultiCursor(t *testing.T) {
 	ct := newEditorTest(t, "go", "foo := 1\nbar := foo\nfoo++")
 	ct.st.Select(0, 0)
@@ -1120,6 +1166,50 @@ func TestCodeEditorFold(t *testing.T) {
 	ct.run(UnfoldAll)
 	if h.total() != before {
 		t.Fatalf("unfolded height %v of %v", h.total(), before)
+	}
+}
+
+func TestCodeEditorNoFolding(t *testing.T) {
+	ct := newEditorTest(t, "", "|one\n  two\nthree")
+	ct.st.Bindings = []Binding{{Key: ui.KeyF2, Command: Fold}}
+	ct.st.NoFolding = true
+	ct.tt.Frame()
+	ct.key(0, ui.KeyF2)
+	if got := ct.st.Folded(); len(got) != 0 {
+		t.Fatalf("Fold with NoFolding folded %v", got)
+	}
+	ct.key(ui.Cmd, ui.KeyK)
+	ct.key(ui.Cmd, ui.Key0)
+	if got := ct.st.Folded(); len(got) != 0 {
+		t.Fatalf("Fold All with NoFolding folded %v", got)
+	}
+	if ct.st.Run(Fold) {
+		t.Fatal("Fold ran with NoFolding")
+	}
+	// Every command that folds, but none that unfolds.
+	for cmd := Fold; cmd <= FoldLevel9; cmd++ {
+		ct.st.Run(SelectAll)
+		ct.st.Run(cmd)
+		if got := ct.st.Folded(); len(got) != 0 {
+			t.Fatalf("%v with NoFolding folded %v", cmd, got)
+		}
+	}
+	ct.st.SetSelections(Selection{})
+	for _, cmd := range []Command{Unfold, ToggleFold, UnfoldAll, UnfoldRecursive} {
+		ct.st.Fold(0)
+		if got := ct.st.Folded(); !slices.Equal(got, []int{0}) {
+			t.Fatalf("State.Fold with NoFolding folded %v, want [0]", got)
+		}
+		if !ct.st.Run(cmd) || len(ct.st.Folded()) != 0 {
+			t.Fatalf("%v with NoFolding left %v folded", cmd, ct.st.Folded())
+		}
+	}
+	ct.st.NoFolding = false
+	ct.tt.Frame()
+	ct.key(ui.Cmd, ui.KeyK)
+	ct.key(ui.Cmd, ui.Key0)
+	if got := ct.st.Folded(); !slices.Equal(got, []int{0}) {
+		t.Fatalf("Fold All folded %v, want [0]", got)
 	}
 }
 

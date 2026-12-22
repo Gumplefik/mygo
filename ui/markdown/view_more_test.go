@@ -7,6 +7,7 @@ import (
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown/parser"
 )
 
 // A table's header cells are named by their text, and a link in one is
@@ -123,11 +124,12 @@ func TestInlineCodeSizeWithoutTheme(t *testing.T) {
 func TestViewOnLinkSetsAnchor(t *testing.T) {
 	anchor := ui.NewSignal("")
 	var clicked []string
-	o := &Options{Anchor: anchor.Get, OnLink: func(dest string) {
+	o := &Options{Anchor: anchor.Get, OnLink: func(dest string) bool {
 		clicked = append(clicked, dest)
 		if strings.HasPrefix(dest, "#") {
 			anchor.Set(dest)
 		}
+		return true
 	}}
 	source := "[Jump](#target) [File](next.md)\n\n" + strings.Repeat("A paragraph before the destination.\n\n", 30) + "# Target\n\nDestination.\n"
 	scroll := ui.NewScrollState()
@@ -159,7 +161,10 @@ func TestViewCodeLinkStreaming(t *testing.T) {
 			asked++
 			return "file:" + code, strings.Contains(code, "/")
 		},
-		OnLink: func(dest string) { opened = append(opened, dest) },
+		OnLink: func(dest string) bool {
+			opened = append(opened, dest)
+			return true
+		},
 	}
 	src := ui.NewSignal("")
 	tt := ui.NewTester(func() { Stream(src, false, o) }, 600, 400)
@@ -174,5 +179,62 @@ func TestViewCodeLinkStreaming(t *testing.T) {
 	}
 	if asked == 0 {
 		t.Error("never asked")
+	}
+}
+
+// Options.Block is asked again for a block whose source changes without
+// its length changing.
+func TestBlockAskedAsItChanges(t *testing.T) {
+	for _, tc := range []struct{ name, from, to string }{
+		{"code", "```\nabc\n```\n", "```\nxyz\n```\n"},
+		{"heading", "# abc\n", "# xyz\n"},
+		{"paragraph", "abc\n", "xyz\n"},
+		{"HTML", "<div>abc</div>\n", "<div>xyz</div>\n"},
+		{"math", "$$\nabc\n$$\n", "$$\nxyz\n$$\n"},
+		{"table", "| a | b |\n|---|---|\n| c | d\n", "| a | b |\n|---|---|\n| c | x\n"},
+		{"list", "- abc\n- def\n", "- abc\n- xyz\n"},
+		{"task", "- [ ] abc\n", "- [x] abc\n"},
+		{"quote", "> abc\n", "> xyz\n"},
+	} {
+		src := ui.NewSignal(tc.from)
+		tt := ui.NewTester(func() {
+			View(src, &Options{Block: func(d *parser.Document, i int) bool {
+				b := d.Block(i)
+				if b.Parent != 0 {
+					return false
+				}
+				ui.Text(d.Source()[b.Start:b.End])
+				return true
+			}})
+		}, 400, 300)
+		src.Set(tc.to)
+		tt.Frame()
+		if got, want := tt.Texts(), strings.TrimSuffix(tc.to, "\n"); len(got) != 1 || got[0] != want {
+			t.Errorf("%s: shows %q, want %q", tc.name, got, want)
+		}
+	}
+}
+
+// Options.Block is not asked again for a block as only others change.
+func TestBlockKeptAsOthersChange(t *testing.T) {
+	const kept = "# Title\n\n```\ncode\n```\n\n"
+	src := ui.NewSignal(kept + "one\n")
+	asked := 0
+	tt := ui.NewTester(func() {
+		View(src, &Options{Block: func(d *parser.Document, i int) bool {
+			if d.Block(i).Kind == parser.Paragraph {
+				return false
+			}
+			asked++
+			ui.Text("block")
+			return true
+		}})
+	}, 400, 300)
+	for _, s := range []string{"two\n", "three\n", "three and more\n"} {
+		src.Set(kept + s)
+		tt.Frame()
+	}
+	if asked != 2 {
+		t.Errorf("asked %d times for two blocks that stay", asked)
 	}
 }

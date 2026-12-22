@@ -120,6 +120,51 @@ func breakAllField() styleField {
 	return f
 }
 
+// textBoxTrimField is s.TextBoxTrim's field, which turns trimming on
+// as the attribute does.
+func textBoxTrimField() styleField {
+	f := enumField("TextBoxTrim", false, textTrimNames, func(s *cstyle) *style.TextTrim { return &s.TextBoxTrim })
+	set := f.set
+	f.set = func(s *cstyle, xs []valExpr, raw string) error {
+		err := set(s, xs, raw)
+		if s.TextBoxTrim > style.TrimNone {
+			uses{}.TextBoxTrim()
+		}
+		return err
+	}
+	return f
+}
+
+// textBoxEdgeField is s.TextBoxEdge's field: its over edge and its
+// under edge, or one for both as the attribute takes it.
+func textBoxEdgeField() styleField {
+	return styleField{name: "TextBoxEdge", text: true,
+		get: func(s *cstyle) (string, bool) {
+			e := s.TextBoxEdge
+			return fmtEnum(uint8(e.Over), textEdgeNames) + ", " + fmtEnum(uint8(e.Under), textEdgeNames), e != style.TextEdges{}
+		},
+		set: func(s *cstyle, xs []valExpr, _ string) error {
+			if len(xs) < 1 || len(xs) > 2 {
+				return errValue
+			}
+			var edges [2]style.TextEdge
+			for i, x := range xs {
+				v, err := toEnum(x, textEdgeNames)
+				if err != nil {
+					return err
+				}
+				edges[i] = style.TextEdge(v)
+			}
+			var under []style.TextEdge
+			if len(xs) == 2 {
+				under = edges[1:]
+			}
+			s.TextBoxEdge = resolved(style.TextBoxEdge(edges[0], under...)).TextBoxEdge
+			return nil
+		},
+		unset: func(s *cstyle) { s.TextBoxEdge = style.TextEdges{} }}
+}
+
 func stringField(name string, text bool, f func(*cstyle) *string) styleField {
 	return styleField{name: name, text: text,
 		get: func(s *cstyle) (string, bool) { v := *f(s); return fmt.Sprintf("%q", v), v != "" },
@@ -196,6 +241,13 @@ var styleFields = []styleField{
 	intField("ColumnSpan", func(s *cstyle) *int16 { return &s.ColumnSpan }),
 	intField("RowSpan", func(s *cstyle) *int16 { return &s.RowSpan }),
 	intField("Order", func(s *cstyle) *int16 { return &s.Order }),
+	{name: "HitSlop",
+		get: func(s *cstyle) (string, bool) { return fmtEdges(s.HitSlop), s.HitSlop.IsSet() },
+		set: func(s *cstyle, xs []valExpr, _ string) (err error) {
+			s.HitSlop, err = toEdges(xs)
+			return err
+		},
+		unset: func(s *cstyle) { s.HitSlop = style.Edges{} }},
 	enumField("Position", false, positionNames, func(s *cstyle) *style.PositionMode { return &s.Position }),
 	lengthField("Top", func(s *cstyle) *style.Length { return &s.Top }),
 	lengthField("Right", func(s *cstyle) *style.Length { return &s.Right }),
@@ -361,6 +413,8 @@ var styleFields = []styleField{
 	colorField("CaretColor", true, func(s *cstyle) *style.Color { return &s.CaretColor }),
 	colorField("PlaceholderColor", true, func(s *cstyle) *style.Color { return &s.PlaceholderColor }),
 	floatField("CaretWidth", true, func(s *cstyle) *float32 { return &s.CaretWidth }),
+	textBoxTrimField(),
+	textBoxEdgeField(),
 	{name: "Transition",
 		get: func(s *cstyle) (string, bool) { return fmtTransition(s.Transition), s.Transition != nil },
 		set: func(s *cstyle, xs []valExpr, _ string) error {
@@ -469,7 +523,7 @@ func fieldUnits(i int) []uint {
 					continue
 				case rest == "",
 					name == "Pose",
-					(name == "Padding" || name == "Margin" || name == "Borders") &&
+					(name == "Padding" || name == "Margin" || name == "Borders" || name == "HitSlop") &&
 						(rest == "Top" || rest == "Right" || rest == "Bottom" || rest == "Left" || rest == "Flags"):
 					unitsOf[i] = append(unitsOf[i], uint(u))
 				}
@@ -602,7 +656,7 @@ func attrCall(name, value string) string {
 		return value
 	}
 	switch name {
-	case "Padding", "Margin":
+	case "Padding", "Margin", "HitSlop":
 		return valuePkg + name + "(" + args("Pad") + ")"
 	case "Borders":
 		return valuePkg + "BorderWidth(" + args("Pad") + ")"

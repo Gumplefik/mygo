@@ -21,7 +21,7 @@ var rpmRelease = "1"
 // See:
 //   - https://github.com/rpm-software-management/rpm/blob/master/rpmrc.in
 //   - https://github.com/goreleaser/nfpm/blob/main/rpm/rpm.go
-var rpmArch = map[string]string{"amd64": "x86_64", "arm64": "aarch64", "386": "i386", "arm": "armv7hl", "riscv64": "riscv64"}
+var rpmArch = map[string]string{"amd64": "x86_64", "arm64": "aarch64", "386": "i386", "arm": "armv7hl", "loong64": "loongarch64", "riscv64": "riscv64"}
 
 // rpmPackages maps common Debian package names from Linux.Depends to the
 // RPM requirements that provide them across distributions. GStreamer plugin
@@ -69,7 +69,7 @@ var rpmRecommends = []string{"libsecret-1.so.0"}
 // 64-bit architectures.
 func rpmSuffix(goarch string) string {
 	switch goarch {
-	case "amd64", "arm64", "riscv64":
+	case "amd64", "arm64", "loong64", "riscv64":
 		return "()(64bit)"
 	}
 	return ""
@@ -154,10 +154,7 @@ func writeRpm(c *Config, stage, name, goarch string, app []string, manifests []l
 				}
 				files.link(target, link)
 			default:
-				mode := uint(0o644)
-				if info.Mode()&0o111 != 0 {
-					mode = 0o755
-				}
+				mode := uint(linuxPackageMode(rel, name, info.Mode()))
 				files.fileFromPath(target, p, mode)
 			}
 			return nil

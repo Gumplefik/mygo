@@ -64,6 +64,7 @@ peaks, frameCount, err := audio.ReadPeaks(d, framesPerPeak)
 | `SetPreservesPitch(true)` | 在任何速度下保持音高，如同 HTML 媒体的 `preservesPitch`：1.5× 的语音仍是录制时的嗓音 |
 | `SetLoop(true)` | 在结尾重新开始，没有间隙 |
 | `SetLoopRange(start, end)` | 从 `end` 循环回 `start`：一首曲子的前奏播放一次，然后是它的循环（`end` 为 0 表示结尾） |
+| `SetLoopFrames(start, end)` | 用源音频的帧数指定同样的循环区间，`end` 是不播放的第一帧 |
 | `SetPrimary(true)` | 输出按这个播放器的采样率播放，采样率变化时重新打开 |
 
 设置方法都返回播放器，以便链式调用。音量变化、暂停和继续都在 5 ms 内渐变，所以不会有咔嗒声。`audio.SetVolume` 设置所有声音的音量。
@@ -147,6 +148,26 @@ if err := s.WriteWAV(f); err != nil {
 
 写入时超出 -1 到 1 的采样（混音过载时会有）会被截断，而不是回绕（回绕会爆音），不是数字的采样是静音。
 
+### WAV 循环标记
+
+`ReadWAVLoop` 接收实现 `io.ReaderAt` 的 WAV 文件，从 `smpl` 元数据中读取循环。它会检查采样数据前后的块，并保留文件的读取位置。它选取第一个按整帧正向无限循环的区间，将 WAV 包含末帧的写法转成 `SetLoopFrames` 使用的右开区间。没有匹配的标记时，起点和终点都返回 0。
+
+```go
+start, end, err := audio.ReadWAVLoop(file)
+if err != nil {
+	return err
+}
+music, err := audio.OpenStream(file)
+if err != nil {
+	return err
+}
+if end > start {
+	music.SetLoopFrames(start, end)
+	music.Seek(0) // 丢弃设置循环前预读的帧
+}
+music.Play()
+```
+
 ### MP4
 
 `audio/mp4` 包负责读取容器，既支持完整的 .m4a 文件，也支持 DASH 流所用的分片文件（.m4s）；分片文件在全局媒体头之后，使用独立的分片头描述各个数据包。数据包由相应的编解码器解码：内置支持 Apple Lossless，导入 `audio/aac` 或 `audio/flac` 可为 MP4 添加 AAC 或 FLAC 支持，这两个包会自动导入 `audio/mp4`：
@@ -172,7 +193,7 @@ mp4.RegisterCodec("Opus", func(config []byte) (mp4.Codec, error) {
 
 ## 输出
 
-音频输出在首次播放时打开，全部停止五秒后关闭，因此不播放声音的应用不会占用音频设备。输出采用立体声，提前混音约 40 ms，采样率由开始播放的那个声音决定：44.1 kHz 的音频不会先被重采样到 48 kHz，系统拿到的就是文件本身的采样率，PipeWire 等系统混音器可以跟随它。其他采样率的播放器在播放时重采样。有效采样率高于输出的音频——例如 88.2、96 或 192 kHz 的音频，或加速播放的音频——会先经过低通滤波：20 kHz 以内的频率响应保持平坦，24 kHz 及以上衰减 80 dB，避免这些高频成分混叠为可听音调；每个这样的 96 kHz 播放器约占用 1% 的单核算力。
+音频输出在首次播放时打开，全部停止五秒后关闭，因此不播放声音的应用不会占用音频设备。输出采用立体声，提前混音约 40 ms，采样率由开始播放的那个声音决定：44.1 kHz 的音频不会先被重采样到 48 kHz，系统拿到的就是文件本身的采样率，PipeWire 等系统混音器可以跟随它。其他采样率的播放器在播放时重采样。上采样和下采样都使用同一个线性相位 Kaiser-Sinc 多相重采样器。按原速播放时，44.1 kHz 和 48 kHz 输出在 20 kHz 以内的频率响应都保持平坦，阻带衰减和镜像抑制均达 115 dB 以上。动态变速时，抗混叠能力仍保持在 16 位音频水平。重采样器在热路径上不分配内存。
 
 同时播放音乐和音效的应用可以把音乐标记为主要的播放器，这样输出就按音乐的采样率播放，音效被混进其中：
 

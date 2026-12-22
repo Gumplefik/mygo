@@ -4,6 +4,7 @@ import (
 	"log"
 	"os"
 	"time"
+	"weak"
 
 	"github.com/egoist/mygo/internal/platform"
 	"github.com/egoist/mygo/internal/raster"
@@ -32,6 +33,8 @@ func View(view func()) *Content { return &Content{view: view} }
 
 // RegisterFont adds a TrueType or OpenType font, or collection, that text
 // can use as s.Font family. An empty family keeps the font's own name.
+// Text reads data in place for as long as the app runs: don't change it
+// afterwards.
 func RegisterFont(data []byte, family string) error {
 	return text.RegisterAppFont(data, family)
 }
@@ -122,6 +125,7 @@ var prepareGPU func(s platform.Surface, ready func()) bool
 func (v *Content) AttachContent(conn *surface.Conn) {
 	surface.Current = currentConn
 	h := &windowHost{conn: conn}
+	windowOpened(h)
 	e := newEngine(h)
 	e.accessPace, e.accessLater = accessPace, h.later
 	h.e = e
@@ -239,7 +243,8 @@ func (e *engine) followed(t *Theme) *Theme {
 func platformPreferences(p platform.Preferences) Preferences {
 	pr := Preferences{
 		ReduceMotion: p.ReduceMotion, ReduceTransparency: p.ReduceTransparency, HighContrast: p.HighContrast,
-		TextScale: float32(p.TextScale), Pointer: PointerAccuracy(p.Pointer), AnyPointer: PointerAccuracy(p.AnyPointer),
+		AlwaysShowScrollbars: p.AlwaysShowScrollbars,
+		TextScale:            float32(p.TextScale), Pointer: PointerAccuracy(p.Pointer), AnyPointer: PointerAccuracy(p.AnyPointer),
 		NoHover: p.NoHover, NoAnyHover: p.NoAnyHover,
 	}
 	if p.Accent.A > 0 {
@@ -315,7 +320,7 @@ type windowHost struct {
 	detached       bool
 	// timers are the runtime's timers of after not fired yet, which
 	// detach stops.
-	timers map[*time.Timer]struct{}
+	timers map[*hostTimer]struct{}
 	// view is the view to make, until the window first needs it (mount).
 	view func()
 	bg   scene.Color
@@ -367,11 +372,20 @@ func (h *windowHost) armIdle(d time.Duration) {
 	}
 	h.idleAt, h.idleArmed = at, true
 	if h.idleTimer == nil {
-		h.idleTimer = time.AfterFunc(d, func() { h.conn.Post(h.idle) })
+		w := weak.Make(h)
+		h.idleTimer = time.AfterFunc(d, func() {
+			if h := w.Value(); h != nil {
+				h.conn.Post(h.idle)
+			}
+		})
 	} else {
 		h.idleTimer.Reset(d)
 	}
 }
+
+// tidyLater has the engine tidy what it let go of out of sight (tidy)
+// once the window is idle.
+func (h *windowHost) tidyLater() { h.armIdle(frameIdle) }
 
 // idle runs on the main thread after frames stop: it frees the frame drawn
 // in memory, what text shaped lately keeps and what the GPU renderer's
@@ -386,9 +400,20 @@ func (h *windowHost) idle() {
 		h.armIdle(frameIdle - since)
 		return
 	}
+	// A nested event loop can run idle during another window's frame.
+	// Don't move glyphs while that frame still uses their coordinates.
+	for _, c := range current {
+		if c.e != nil && c.e.inFrame && c.e.text == h.e.text {
+			h.armIdle(frameIdle)
+			return
+		}
+	}
+	h.e.tidy()
+	h.e.restStyles()
 	h.soft.Release()
 	if h.e.text != nil {
 		h.e.text.ReleaseShaping()
+		h.e.text.TrimAtlases()
 	}
 	if r, ok := h.gpu.(idleTrimmer); ok {
 		r.TrimIdle()
@@ -430,7 +455,7 @@ func (h *windowHost) uiFont() {
 	}
 	if h.conn.FontRendering != nil {
 		r := h.conn.FontRendering()
-		sys.SetFontRendering(r.Antialias, r.Hinting, r.Subpixels)
+		sys.SetFontRendering(r.Antialias, r.Hinting, r.Subpixels, r.HintMetrics)
 	}
 }
 
@@ -487,27 +512,41 @@ func (h *windowHost) wakeAt(t time.Time) (stop func()) {
 // detached meanwhile.
 func (h *windowHost) later(d time.Duration, fn func()) { h.after(d, fn) }
 
+// hostTimer pairs a runtime timer with the main-thread callback it runs:
+// stop and detach clear fn so a stopped timer sitting as a zombie in Go's
+// timer heap keeps neither the host nor the callback's state alive.
+type hostTimer struct {
+	rt *time.Timer
+	fn func()
+}
+
 // after runs fn on the main thread once d passed, unless the content was
 // detached meanwhile, and returns a function stopping it. The runtime
-// holds the timer, and so the window, until it fires: detach stops those
-// not fired, so that a window closed goes at once (#3376).
+// holds the timer until it fires or is swept: weak references and clearing
+// fn ensure a stopped timer keeps neither the window nor fn alive (#3376).
 func (h *windowHost) after(d time.Duration, fn func()) (stop func()) {
-	var rt *time.Timer
-	rt = time.AfterFunc(d, func() {
-		h.post(func() {
-			delete(h.timers, rt)
-			if !h.detached {
-				fn()
-			}
-		})
+	t := &hostTimer{fn: fn}
+	w := weak.Make(h)
+	t.rt = time.AfterFunc(d, func() {
+		if h := w.Value(); h != nil {
+			h.post(func() {
+				cb := t.fn
+				t.fn = nil
+				delete(h.timers, t)
+				if cb != nil && !h.detached {
+					cb()
+				}
+			})
+		}
 	})
 	if h.timers == nil {
-		h.timers = map[*time.Timer]struct{}{}
+		h.timers = map[*hostTimer]struct{}{}
 	}
-	h.timers[rt] = struct{}{}
+	h.timers[t] = struct{}{}
 	return func() {
-		rt.Stop()
-		delete(h.timers, rt)
+		t.rt.Stop()
+		t.fn = nil
+		delete(h.timers, t)
 	}
 }
 
@@ -559,15 +598,23 @@ func (h *windowHost) event(ev platform.SurfaceEvent) bool {
 		} else if h.gpu != nil {
 			h.gpu.Release()
 		}
-		if ev.Kind == platform.SurfaceLowMemory {
-			h.releaseParked()
-		} else {
-			h.renewed = true
-		}
 		h.gpu = nil
 		h.gpuTried, h.retryAt = false, time.Time{}
 		e.markAll(dirtyPaint)
-		e.prev.Reset(0, 0, scene.Color{})
+		if ev.Kind == platform.SurfaceLowMemory {
+			// What the next frame paints again, as all of it repaints: the
+			// software frame buffer, the scenes and what they hold, the
+			// SVGs drawn and what painting paths reuses.
+			h.releaseParked()
+			h.soft.Release()
+			h.last = nil
+			e.cur, e.prev = &scene.Scene{}, &scene.Scene{}
+			e.pictures, e.picturesBy = nil, nil
+			e.paths = nil
+		} else {
+			h.renewed = true
+			e.prev.Reset(0, 0, scene.Color{})
+		}
 		h.requestFrame()
 		return false
 	case platform.SurfaceHidden, platform.SurfaceShown:
@@ -579,6 +626,11 @@ func (h *windowHost) event(ev platform.SurfaceEvent) bool {
 			h.inputDue = false
 		}
 		h.tellOccluded()
+		if ev.Kind == platform.SurfaceHidden {
+			// What was removed while it showed, which no frame freed
+			// yet, is freed once idle.
+			h.e.askTidy()
+		}
 		if ev.Kind == platform.SurfaceShown && h.held && !h.occluded() {
 			// What changed out of sight draws now.
 			h.held = false
@@ -617,6 +669,11 @@ func (h *windowHost) event(ev platform.SurfaceEvent) bool {
 		defer func() { h.framing = false }()
 		h.size()
 		again, n := h.deferred, h.presents
+		if (h.unshown || again) && e.atlasesMoved() {
+			// Another window may have repacked the shared atlases while
+			// this frame waited to show. Its glyphs have moved.
+			e.markAll(dirtyPaint)
+		}
 		e.frame(at)
 		if (h.unshown || again && h.presents == n) && h.last != nil {
 			h.present(h.last)
@@ -729,6 +786,8 @@ func (h *windowHost) present(s *scene.Scene) {
 		}
 		return
 	}
+	// Moving layers on whole pixels: copied, not resampled, every frame.
+	h.soft.Snap = true
 	damage := h.soft.Render(s)
 	m := &h.soft.Image
 	if d, ok := h.conn.Surface.(platform.DamageSurface); ok {
@@ -774,7 +833,8 @@ func (h *windowHost) ready() {
 // preparesGPU reports whether what the GPU renderer needs is made off the
 // main thread (prepareGPU).
 func (h *windowHost) preparesGPU() bool {
-	return prepareGPU != nil && h.conn.Post != nil && os.Getenv("MYGO_GPU") != "0"
+	return prepareGPU != nil && h.conn.Post != nil && os.Getenv("MYGO_GPU") != "0" &&
+		h.conn.Surface.Native() != (platform.SurfaceNative{})
 }
 
 // waitGPU reports whether the frame draws in memory while what the GPU
@@ -1011,13 +1071,16 @@ func (h *windowHost) capture() (int, int, []byte) {
 // detach lets go of everything once the window closed.
 func (h *windowHost) detach() {
 	h.detached = true
+	defer windowClosed(h)
 	h.e.close()
-	for rt := range h.timers {
-		rt.Stop()
+	for t := range h.timers {
+		t.rt.Stop()
+		t.fn = nil
 	}
 	h.timers = nil
 	if h.idleTimer != nil {
 		h.idleTimer.Stop()
+		h.idleTimer = nil
 	}
 	h.soft.Release()
 	if h.gpu != nil {
@@ -1025,6 +1088,7 @@ func (h *windowHost) detach() {
 		h.gpu = nil
 	}
 	h.releaseParked()
+	h.view = nil
 	h.last = nil
 }
 
@@ -1076,7 +1140,9 @@ func (e *engine) close() {
 	// to megabytes.
 	e.nodes, e.texts, e.tcache, e.ext, e.inks = nil, nil, nil, nil, nil
 	e.keys, e.clips, e.free, e.retired = nil, nil, nil, nil
+	e.pictures, e.picturesBy = nil, nil
 	e.styles = styleTable{}
+	e.painter = Painter{}
 	e.cur, e.prev = &scene.Scene{}, &scene.Scene{}
 }
 

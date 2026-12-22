@@ -11,7 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -271,7 +271,10 @@ func (w *window) setUp(controller uintptr) {
 		withHandler(fn, func(h uintptr) uintptr { return comCall(w.webview, index, h, uintptr(unsafe.Pointer(&tok))) })
 	}
 	add(wvAddNavigationStarting, w.navigationStarting)
-	add(wvAddContentLoading, func(_, _ uintptr) { w.h.NavigationCommitted(w.URL()) })
+	add(wvAddContentLoading, func(_, _ uintptr) {
+		w.fileChooserGen++
+		w.h.NavigationCommitted(w.URL())
+	})
 	add(wvAddNavigationCompleted, w.navigationCompleted)
 	add(wvAddDocumentTitleChanged, func(_, _ uintptr) {
 		var p uintptr
@@ -315,6 +318,7 @@ func (w *window) setUp(controller uintptr) {
 	// the window out again (pageFullScreenChanged).
 	add(wvAddContainsFullScreenElementChanged, func(_, _ uintptr) { w.pageFullScreenChanged() })
 	add(wvAddProcessFailed, func(_, args uintptr) {
+		w.fileChooserGen++
 		var kind int32
 		comCall(args, procFailedGetKind, uintptr(unsafe.Pointer(&kind)))
 		switch kind {
@@ -1560,7 +1564,7 @@ func (w *window) resourceRequested(_, args uintptr) {
 	}
 
 	if html, ok := w.htmlFor[uri]; ok && resource == document {
-		w.respond(args, 0, http.StatusOK, http.Header{"Content-Type": {"text/html; charset=utf-8"}}, []byte(html))
+		w.respond(args, 0, 200, textproto.MIMEHeader{"Content-Type": {"text/html; charset=utf-8"}}, []byte(html))
 		return
 	}
 	target := w.appURL(uri)
@@ -1571,20 +1575,26 @@ func (w *window) resourceRequested(_, args uintptr) {
 	sreq := &platform.SchemeRequest{Method: takeWstr(p), URL: target, Header: requestHeaders(req)}
 	var content uintptr
 	if comCall(req, reqGetContent, uintptr(unsafe.Pointer(&content))) == sOK && content != 0 {
-		sreq.Body = platform.BytesBody(readStream(content))
+		var status int
+		sreq.Body, status = readStream(content, &sreq.BodyReservation)
 		release(content)
+		if status != 0 {
+			sreq.BodyReservation.Release()
+			sreq.RejectStatus = status
+		}
 	}
 	if resource == media {
 		// Media elements ask for the rest of the file from a byte on
 		// (bytes=X-): narrowed, a response ends soon, and the element asks
 		// for what follows as it plays.
-		header := http.Header(sreq.Header)
+		header := textproto.MIMEHeader(sreq.Header)
 		if r := header.Get("Range"); r != "" {
 			header.Set("Range", schemestream.ClampRange(r, mediaRange))
 		}
 	}
 	var deferral uintptr
 	if comCall(args, resReqGetDeferral, uintptr(unsafe.Pointer(&deferral))) != sOK {
+		sreq.BodyReservation.Release()
 		return
 	}
 	addRef(args)
@@ -1600,8 +1610,8 @@ func (w *window) resourceRequested(_, args uintptr) {
 	w.h.SchemeRequest(sreq)
 }
 
-func requestHeaders(req uintptr) http.Header {
-	h := http.Header{}
+func requestHeaders(req uintptr) textproto.MIMEHeader {
+	h := textproto.MIMEHeader{}
 	var headers, iter uintptr
 	if comCall(req, reqGetHeaders, uintptr(unsafe.Pointer(&headers))) != sOK || headers == 0 {
 		return h
@@ -1630,12 +1640,12 @@ func requestHeaders(req uintptr) http.Header {
 
 // respond answers a WebResourceRequested event; deferral is 0 for a
 // synchronous answer.
-func (w *window) respond(args, deferral uintptr, status int, header http.Header, body []byte) {
+func (w *window) respond(args, deferral uintptr, status int, header textproto.MIMEHeader, body []byte) {
 	w.respondStream(args, deferral, status, header, memStream(body))
 }
 
 // respondStream answers with the body stream, and releases it.
-func (w *window) respondStream(args, deferral uintptr, status int, header http.Header, stream uintptr) {
+func (w *window) respondStream(args, deferral uintptr, status int, header textproto.MIMEHeader, stream uintptr) {
 	var raw strings.Builder
 	for k, vs := range header {
 		for _, v := range vs {
@@ -1644,7 +1654,7 @@ func (w *window) respondStream(args, deferral uintptr, status int, header http.H
 	}
 	var resp uintptr
 	hr := comCall(w.environment(), envCreateWebResourceResponse, stream, uintptr(status),
-		uintptr(unsafe.Pointer(u16(http.StatusText(status)))), uintptr(unsafe.Pointer(u16(raw.String()))), uintptr(unsafe.Pointer(&resp)))
+		uintptr(unsafe.Pointer(u16(statusText(status)))), uintptr(unsafe.Pointer(u16(raw.String()))), uintptr(unsafe.Pointer(&resp)))
 	release(stream)
 	if !failed(hr) && resp != 0 {
 		comCall(args, resReqPutResponse, resp)
@@ -1688,7 +1698,7 @@ type schemeResponse struct {
 	url      string
 	document bool // a page loads, rather than a resource of one
 	status   int
-	header   http.Header
+	header   textproto.MIMEHeader
 	pipe     *schemestream.Pipe
 	// answered is set once WebView2 has its answer and the deferral is
 	// complete; streaming when that answer is the pipe's stream; done
@@ -1709,7 +1719,7 @@ func (r *schemeResponse) Respond(status int, header map[string][]string) {
 	if r.document && status < 300 && isDownload(r.header) {
 		// WebView2 does not download what it gets from here: the page
 		// stays, and the app serves the URL again into a download.
-		r.answer(http.StatusNoContent, nil, nil)
+		r.answer(204, nil, nil)
 		r.pipe.Release() // the handler's writes fail: nothing reads them
 		r.w.h.SchemeDownload(r.url)
 	}
@@ -1733,7 +1743,7 @@ func (r *schemeResponse) handover() {
 		return
 	}
 	if r.status == 0 {
-		r.status = http.StatusOK
+		r.status = 200
 	}
 	r.answered, r.streaming = true, true
 	size := int64(-1)
@@ -1748,7 +1758,7 @@ func (r *schemeResponse) handover() {
 
 // answer answers with a body held whole, and cancels the context. With
 // status 0, it only completes the deferral: WebView2 gets no response.
-func (r *schemeResponse) answer(status int, header http.Header, body []byte) {
+func (r *schemeResponse) answer(status int, header textproto.MIMEHeader, body []byte) {
 	r.answered = true
 	if !r.w.closed && status != 0 {
 		r.w.respond(r.args, r.deferral, status, header, body)
@@ -1762,7 +1772,7 @@ func (r *schemeResponse) answer(status int, header http.Header, body []byte) {
 
 // isDownload reports whether a page response is a file to save: an
 // attachment, or plain bytes.
-func isDownload(h http.Header) bool {
+func isDownload(h textproto.MIMEHeader) bool {
 	disposition := strings.ToLower(strings.TrimSpace(h.Get("Content-Disposition")))
 	return strings.HasPrefix(disposition, "attachment") || strings.HasPrefix(h.Get("Content-Type"), "application/octet-stream")
 }
@@ -1777,7 +1787,7 @@ func (r *schemeResponse) Finish() {
 		return
 	}
 	if r.status == 0 {
-		r.status = http.StatusOK
+		r.status = 200
 	}
 	r.answer(r.status, r.header, r.pipe.Take())
 	r.pipe.Release()
@@ -1792,7 +1802,7 @@ func (r *schemeResponse) Fail(err error) {
 	case r.streaming:
 		r.pipe.Fail(err) // WebView2's reads fail once they took what came before
 	case !r.answered:
-		r.answer(http.StatusBadGateway, http.Header{"Content-Type": {"text/plain; charset=utf-8"}}, []byte(err.Error()))
+		r.answer(502, textproto.MIMEHeader{"Content-Type": {"text/plain; charset=utf-8"}}, []byte(err.Error()))
 		r.pipe.Release()
 	}
 }

@@ -458,9 +458,14 @@ type WindowOptions struct {
 	X, Y           int
 	Width, Height  int
 	Center         bool
-	UseContentSize bool
+	UseContentSize bool // Width and Height are the content's, not the frame's
 	MinSize        Size
 	MaxSize        Size
+	// ContentLimits makes MinSize and MaxSize, and the limits
+	// SetMinimumSize and SetMaximumSize give later, bound the content
+	// rather than the frame: what the app asked for with UseContentSize,
+	// which a window restored to its frame's size no longer has.
+	ContentLimits bool
 	// StateBounds is the window's restored normal rectangle in the
 	// screen's pixels, set by WindowStateBackend. It overrides X, Y,
 	// Width and Height.
@@ -492,8 +497,8 @@ type WindowOptions struct {
 	// AppKit's traffic lights on macOS, and on Linux and Windows controls
 	// the backend puts over the page (see Window.TitleBar).
 	TitleBarStyle string
-	// TitleBarHeight is the height of a hidden title bar in DIPs (Linux,
-	// Windows); 0 is the backend's own.
+	// TitleBarHeight is the height of a hidden title bar in DIPs; 0 is the
+	// backend's own.
 	TitleBarHeight int
 	// HideWindowButtons hides the window controls of a hidden title bar,
 	// which the page draws itself: TitleBar is then zero.
@@ -548,6 +553,10 @@ type WindowOptions struct {
 	// Autoplay lets the page play audible media without a user gesture
 	// (mygo.PageOptions.Autoplay).
 	Autoplay bool
+	// HighRefreshRate lets WebKit follow the display's refresh rate above
+	// 60 Hz instead of preferring updates near 60 FPS
+	// (mygo.PageOptions.HighRefreshRate).
+	HighRefreshRate bool
 	// PictureInPicture lets the page's videos go into picture in picture
 	// (macOS, WebKit's private _allowsPictureInPictureMediaPlayback);
 	// WebView2 lets them already, and WebKitGTK has none.
@@ -962,6 +971,15 @@ type WebView interface {
 	Close()
 }
 
+// ContentSizeWebView is a WebView showing content of the app's whose
+// size in pixels may change without its placement changing, as a
+// swap chain the app resizes (Windows): the content places it again when
+// ContentSize changes. ContentSize returns 0, 0 for any other content.
+type ContentSizeWebView interface {
+	WebView
+	ContentSize() (width, height int32)
+}
+
 // WebViewPlacement is where the content of a surface shows a web view
 // (Surface.PlaceWebViews), in DIPs relative to the surface.
 type WebViewPlacement struct {
@@ -1140,6 +1158,11 @@ type WindowHandler interface {
 	// backend describes its menu only while it does.
 	ContextMenu(m *ContextMenu) ContextMenuResponse
 	HandlesContextMenu() bool
+	// FileChooser asks how to answer a page's <input type="file"> request,
+	// and HandlesFileChooser whether to ask at all: a backend intercepts
+	// file choosers only while it does.
+	FileChooser(req FileChooserRequest) FileChooserResponse
+	HandlesFileChooser() bool
 
 	// SurfaceEvent delivers input on the window's Surface, and changes of
 	// it. For FileDragOver and FileDrop it reports whether the content
@@ -1188,6 +1211,8 @@ type NewWindowRequest struct {
 
 // SchemeRequest is a request for a custom protocol.
 type SchemeRequest struct {
+	BodyReservation SchemeBodyReservation
+	RejectStatus    int // Nonzero when the native request body could not be accepted.
 	// Context is cancelled when the webview no longer needs the response.
 	Context context.Context
 	Method  string
@@ -1435,11 +1460,18 @@ type LaterClipboard interface {
 	WriteTextThen(text string, done func(error))
 }
 
+// FileManager selects a file or directory in its parent. It is separate
+// from Shell so apps that bind services only link it when they use it.
+type FileManager interface {
+	ShowItemInFolder(path string)
+	// RevealItem reports the result on the main thread. The path is absolute.
+	RevealItem(path string, done func(error))
+}
+
 // Shell integrates with the desktop environment.
 type Shell interface {
 	OpenExternal(url string) error
 	OpenPath(path string) error
-	ShowItemInFolder(path string)
 	TrashItem(path string) error
 	// TrashItemResult moves the item at path to the trash and returns the
 	// path where it landed inside the trash directory. It is supported on
@@ -1466,6 +1498,21 @@ type Shell interface {
 	// is supported on macOS, Linux and Windows; other platforms return
 	// (Application{}, ErrUnsupported).
 	DefaultApp(url string) (Application, error)
+}
+
+// ProcessLauncher lets a Shell handle process launches itself (the fake
+// records them). Native launchers are functions so an app that never
+// launches a process doesn't link them through its Shell's method set.
+type ProcessLauncher interface {
+	LaunchExecutable(path string, options LaunchOptions) error
+}
+
+// LaunchOptions describes the arguments, environment and working directory
+// of a new process. A nil Env inherits, an empty one starts clean.
+type LaunchOptions struct {
+	Args []string
+	Env  []string
+	Dir  string
 }
 
 // Application is an installed application (Backend.Applications): Path is
@@ -1526,6 +1573,12 @@ type Preferences struct {
 	// HighContrast asks for more contrast: macOS's Increase Contrast,
 	// Windows's contrast themes, the desktop portal's higher contrast.
 	HighContrast bool
+	// AlwaysShowScrollbars reports that the desktop prefers scroll bars to
+	// stay visible rather than hide until scrolling: macOS's "Show scroll
+	// bars: Always" (or an external mouse under "Automatically based on
+	// mouse or trackpad"), Windows's "Always show scrollbars", and Linux's
+	// gtk-overlay-scrolling or GNOME's overlay-scrolling turned off.
+	AlwaysShowScrollbars bool
 	// TextScale is how many times larger than usual text should be, as
 	// Windows's and GNOME's text size settings say; 0 or 1 for usual.
 	TextScale float64
@@ -1570,7 +1623,8 @@ const (
 )
 
 // FontRendering is how the desktop's settings say to rasterize text, as
-// GTK's gtk-xft settings: each field is "" for the default, or unknown.
+// GTK has its labels rasterize it: each string is "" for the default, or
+// unknown.
 type FontRendering struct {
 	// Antialias is "none", "gray" or "subpixel".
 	Antialias string
@@ -1579,6 +1633,10 @@ type FontRendering struct {
 	// Subpixels is the order of the screen's subpixels: "rgb", "bgr",
 	// "vrgb" or "vbgr".
 	Subpixels string
+	// HintMetrics fits the metrics of fonts to whole pixels and puts
+	// glyphs on whole pixels, as GTK 3 did; GTK 4 lays text out unhinted
+	// unless its settings say otherwise.
+	HintMetrics bool
 }
 
 // PDFOptions configures Window.PrintToPDF; lengths are in inches.
@@ -1665,6 +1723,36 @@ type Network interface {
 // no secret for the service and account.
 var ErrSecretNotFound = errors.New("mygo: secret not found")
 
+// ErrSecretCanceled is what Secrets.Secret fails with when the user
+// dismissed the system's prompt of a secret stored with a presence.
+var ErrSecretCanceled = errors.New("mygo: secret: the user canceled")
+
+// ErrSecretInvalidated is what Secrets.Secret fails with when the secret
+// can no longer be read: its presence was SecretPresenceBiometry and the
+// enrolled biometry changed, or, on Android, the screen lock was removed
+// or the item came from another device's backup.
+var ErrSecretInvalidated = errors.New("mygo: secret: no longer readable on this device")
+
+// SecretPresence is who must confirm they are there for a secret to be
+// read (mygo.SecretPresence).
+type SecretPresence int
+
+const (
+	SecretPresenceNone SecretPresence = iota
+	// SecretPresenceUser: biometry or the device's passcode.
+	SecretPresenceUser
+	// SecretPresenceBiometry: biometry as enrolled when the secret was
+	// stored.
+	SecretPresenceBiometry
+)
+
+// SecretOptions is how a secret is stored (mygo.SecretOptions). The core
+// sets ThisDeviceOnly with a presence.
+type SecretOptions struct {
+	ThisDeviceOnly bool
+	Presence       SecretPresence
+}
+
 // Secrets keeps small secrets in the system's credential store: the
 // Keychain on macOS, the Secret Service on Linux (through libsecret) and
 // the Credential Manager on Windows. A secret is identified by a service,
@@ -1674,9 +1762,15 @@ var ErrSecretNotFound = errors.New("mygo: secret not found")
 // and they may block while the system asks the user, e.g. to unlock the
 // keyring: the core never calls them on the main thread of a running app.
 type Secrets interface {
-	SetSecret(service, account string, secret []byte) error
-	// Secret fails with ErrSecretNotFound when there is none.
-	Secret(service, account string) ([]byte, error)
+	// SetSecret replaces what the store has for service and account with a
+	// secret stored as options say, and fails with ErrUnsupported for
+	// options the store can't keep.
+	SetSecret(service, account string, secret []byte, options SecretOptions) error
+	// Secret fails with ErrSecretNotFound when there is none. Reading a
+	// secret stored with a presence shows the system's prompt with prompt,
+	// the reason, or the system's own words when empty, and fails with
+	// ErrSecretCanceled when the user dismisses it.
+	Secret(service, account, prompt string) ([]byte, error)
 	// DeleteSecret succeeds when there is no secret to delete.
 	DeleteSecret(service, account string) error
 }

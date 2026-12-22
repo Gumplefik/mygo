@@ -8,19 +8,19 @@ import "github.com/egoist/mygo/internal/platform"
 // shows. The window follows fingers from the first, as a phone's does.
 func (t *Tester) FingerDown(p Point) {
 	t.e.enableTouch()
-	t.e.event(platform.SurfaceEvent{Kind: platform.PointerMove, X: float64(p.X), Y: float64(p.Y), Touch: true})
-	t.e.event(platform.SurfaceEvent{Kind: platform.PointerDown, X: float64(p.X), Y: float64(p.Y), Clicks: 1, Touch: true})
+	t.e.event(platform.SurfaceEvent{Kind: platform.PointerMove, X: float64(p.X), Y: float64(p.Y), Touch: true, Pointer: platform.PointerTouch})
+	t.e.event(platform.SurfaceEvent{Kind: platform.PointerDown, X: float64(p.X), Y: float64(p.Y), Clicks: 1, Touch: true, Pointer: platform.PointerTouch})
 	t.Frame()
 }
 
 // FingerMove moves the finger on the screen to p.
 func (t *Tester) FingerMove(p Point) {
-	t.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: float64(p.X), Y: float64(p.Y), Touch: true})
+	t.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: float64(p.X), Y: float64(p.Y), Touch: true, Pointer: platform.PointerTouch})
 }
 
 // FingerUp lifts the finger at p.
 func (t *Tester) FingerUp(p Point) {
-	t.e.event(platform.SurfaceEvent{Kind: platform.PointerUp, X: float64(p.X), Y: float64(p.Y), Clicks: 1, Touch: true})
+	t.e.event(platform.SurfaceEvent{Kind: platform.PointerUp, X: float64(p.X), Y: float64(p.Y), Clicks: 1, Touch: true, Pointer: platform.PointerTouch})
 	t.e.event(platform.SurfaceEvent{Kind: platform.PointerLeave, Touch: true})
 	t.Frame()
 }
@@ -36,7 +36,7 @@ func (t *Tester) CancelPress() {
 // FingerCancel ends the finger as the system does when it takes it away:
 // as a system gesture starts, or a call comes.
 func (t *Tester) FingerCancel() {
-	t.e.event(platform.SurfaceEvent{Kind: platform.PointerCancel, Touch: true, Canceled: true})
+	t.e.event(platform.SurfaceEvent{Kind: platform.PointerCancel, Touch: true, Pointer: platform.PointerTouch, Canceled: true})
 	t.e.event(platform.SurfaceEvent{Kind: platform.PointerLeave, Touch: true})
 	t.Frame()
 }
@@ -47,6 +47,28 @@ func (t *Tester) FingerCancel() {
 func (t *Tester) SetInsets(top, right, bottom, left float32) {
 	t.e.enableTouch()
 	t.e.setInsets(platform.Insets{Top: float64(top), Right: float64(right), Bottom: float64(bottom), Left: float64(left)})
+	t.Frame()
+}
+
+// SetReserved has the window report what the system keeps of it
+// (Context.Reserved), as a phone's: in the window's DIPs.
+func (t *Tester) SetReserved(r Reserved) {
+	t.e.enableTouch()
+	rects := func(v []Rect) []platform.RectF {
+		var f []platform.RectF
+		for _, r := range v {
+			f = append(f, platform.RectF{X: float64(r.X), Y: float64(r.Y), W: float64(r.W), H: float64(r.H)})
+		}
+		return f
+	}
+	in := platform.Reserved{Divisions: rects(r.Divisions), Occlusions: rects(r.Occlusions)}
+	switch r.VerticalBar {
+	case SideLeft:
+		in.VerticalBar = "left"
+	case SideRight:
+		in.VerticalBar = "right"
+	}
+	t.e.setReserved(in)
 	t.Frame()
 }
 

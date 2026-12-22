@@ -3,13 +3,15 @@
 package ui
 
 import (
+	"fmt"
+	"reflect"
+
 	"github.com/egoist/mygo/internal/platform"
 	"github.com/egoist/mygo/internal/surface"
 )
 
-// automate hands the window's content to plugins/automation, when the app
-// links it and MYGO_AUTOMATION asks for it (surface.Automate). Production
-// builds leave it out, as they do the inspector.
+// automate hands the window's content to plugins/automation through
+// surface.Automate. Production builds leave it out with the inspector.
 func (h *windowHost) automate() {
 	if a := surface.Automate; a != nil {
 		a(h.conn, automated{h})
@@ -48,7 +50,7 @@ func (e *engine) automationKeys(t *platform.AccessTree) map[uint64]any {
 			if e.n(c).flags&(flagHidden|flagExiting|flagRemoved) != 0 {
 				continue
 			}
-			if e.nodeKey(c) != nil {
+			if e.namedKey(c) != nil {
 				continue
 			}
 			if seen[uint64(c)] {
@@ -60,7 +62,8 @@ func (e *engine) automationKeys(t *platform.AccessTree) map[uint64]any {
 		}
 		return 0
 	}
-	for id, k := range e.keys {
+	for id := range e.keys {
+		k := e.namedKey(id)
 		if k == nil || e.nodes[id].flags&flagRemoved != 0 {
 			continue
 		}
@@ -75,6 +78,25 @@ func (e *engine) automationKeys(t *platform.AccessTree) map[uint64]any {
 		}
 	}
 	return keys
+}
+
+// namedKey returns id's key as automation and the inspector show it, or
+// nil for none and for one that names nothing outside the app: a pointer,
+// as of rows keyed by their items, which is another in each run, and
+// whose printed form is all of what it points to as that changes. Those
+// that print themselves (fmt.Stringer) name what they do.
+func (e *engine) namedKey(id nodeID) any {
+	k := e.nodeKey(id)
+	if k == nil {
+		return nil
+	}
+	switch reflect.TypeOf(k).Kind() {
+	case reflect.Pointer, reflect.Chan, reflect.UnsafePointer:
+		if _, ok := k.(fmt.Stringer); !ok {
+			return nil
+		}
+	}
+	return k
 }
 
 // FramePending reports whether the content asked for a frame that has not

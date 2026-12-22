@@ -42,6 +42,15 @@ type State struct {
 	// start: as far in as the line by default, at the text's left edge
 	// with WrapIndentNone, or a level deeper with WrapIndentDeeper.
 	WrapIndent WrapIndent
+	// TextAlign places the rows of lines in the editor's width, or in
+	// WrapColumn columns when narrower: Start (the default), Center or
+	// End, as a word processor aligns paragraphs; SpaceBetween justifies
+	// them, widening the spaces between the words of each row of a
+	// wrapped line but its last, and not of a row with right-to-left
+	// text. The spaces a row ends with do not count.
+	// A row wider than the room stays at the start. Indent guides do not
+	// show while the text is not at the start.
+	TextAlign style.Alignment
 	// LineNumbers shows the numbers of lines in the gutter, absolute by
 	// default.
 	LineNumbers LineNumbers
@@ -85,12 +94,22 @@ type State struct {
 	// NoFolding hides the fold markers of the gutter and turns folding
 	// off.
 	NoFolding bool
+	// KeepFoldMarkers keeps the markers on unfolded lines visible when
+	// the pointer leaves the gutter. NoFolding hides all markers.
+	KeepFoldMarkers bool
+	// BracketColors colors the brackets of nested pairs by their depth
+	// (Theme.Brackets), as VS Code's bracket pair colorization.
+	BracketColors bool
 	// NoActiveLine stops highlighting the text area of lines with a caret.
 	NoActiveLine bool
 	// CursorShape is the shape of the carets: bars by default, blocks
 	// over the character after them, as Vim's normal mode has,
 	// underlines, as its pending operators do, or none to hide them.
 	CursorShape CursorShape
+	// SmoothCaret glides focused carets over short movements within the
+	// view. Editing and selection drags move them immediately, as does
+	// the desktop's reduced motion preference.
+	SmoothCaret bool
 	// FitContent makes the editor as high as its lines, to show in a
 	// scroll view or a list, rather than scrolling them itself. The
 	// containers around it scroll it: its find bar and go to line bring
@@ -329,12 +348,14 @@ func (st *State) options() options {
 	}
 	return options{
 		readOnly: st.ReadOnly, font: st.Font, lineHeight: st.LineHeight, tabSize: st.TabSize, indent: st.Indent,
-		wrap: st.SoftWrap, wrapColumn: st.WrapColumn, wrapIndent: st.WrapIndent, lineNumbers: st.LineNumbers, whitespace: st.Whitespace,
+		wrap: st.SoftWrap, wrapColumn: st.WrapColumn, wrapIndent: st.WrapIndent, textAlign: st.TextAlign, lineNumbers: st.LineNumbers, whitespace: st.Whitespace,
 		wrapGuides: st.WrapGuides, indentGuides: !st.NoIndentGuides, stickyScroll: !st.NoStickyScroll,
 		scrollPastEnd: !st.NoScrollPastEnd && !st.FitContent, scrollMargin: scrollMargin,
 		keepScrollbars: st.KeepScrollbars, hideScrollbars: st.NoScrollbars, noScrollbarCarets: st.NoScrollbarCarets, scrollbar: st.Scrollbar,
 		autoClose: !st.NoAutoClose, noCommentAtEnd: st.NoExtendCommentsAtEnd,
-		folding: !st.NoFolding, activeLine: !st.NoActiveLine, cursorShape: st.CursorShape, fitContent: st.FitContent,
+		folding: !st.NoFolding, keepFoldMarkers: st.KeepFoldMarkers,
+		bracketColors: st.BracketColors, activeLine: !st.NoActiveLine, cursorShape: st.CursorShape, fitContent: st.FitContent,
+		smoothCaret: st.SmoothCaret,
 		placeholder: st.Placeholder, label: st.Label, theme: st.Theme, bindings: st.Bindings, multiCursorModifier: st.MultiCursorModifier, gutterMarks: st.GutterMarks,
 		backgrounds: st.LineBackgrounds, textBgs: st.TextBackgrounds, semantic: st.SemanticTokens, diffBase: st.DiffBase, changeColumn: st.ChangeColumn, onCompletion: st.OnCompletion, onHover: st.OnHover, onDefinition: st.OnDefinition,
 		hoverDelay: st.HoverDelay, noPointerHover: st.NoPointerHover,
@@ -435,7 +456,7 @@ func (st *State) Insert(text string) {
 // something.
 func (st *State) Run(cmd Command) bool {
 	st.ensure()
-	ok := st.ed.retry(func() bool { return st.ed.run(cmd) })
+	ok := st.ed.runRetried(cmd)
 	if ok {
 		st.ed.update()
 	}
@@ -654,7 +675,7 @@ func (st *State) OffsetAt(p ui.Point) (int, bool) {
 		return 0, false
 	}
 	row := &l.rows[ri]
-	if cx > row.indent+row.width+v.charWidth/2 {
+	if cx > row.indent+row.width+v.charWidth/2 || (v.align != style.Start && cx < row.indent-v.charWidth/2) {
 		return 0, false
 	}
 	d := v.dispAt(l, row, cx)
@@ -698,7 +719,7 @@ func (st *State) FindMatches() (count, current int) {
 
 // Fold folds the lines indented under line, up to its closing bracket,
 // or the run of imports it starts, as the gutter's marker does; Unfold
-// unfolds them.
+// unfolds them. NoFolding stops the folding commands, not these.
 func (st *State) Fold(line int) {
 	st.ensure()
 	if !st.ed.isFolded(line) {
@@ -922,7 +943,7 @@ func (st *State) ensure() {
 		if ed.unwatch != nil && ed.view.buf != st.Buffer {
 			// Another buffer: the editor follows its edits now.
 			ed.unwatch()
-			ed.unwatch = st.Buffer.watch(ed.watchBuffer)
+			ed.unwatch = st.Buffer.watch(ed.watchBuffer(ed.c))
 		}
 		ed.init(st.Buffer, st.options(), t)
 	} else if ed.opts != nil {

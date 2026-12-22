@@ -8,6 +8,7 @@
 package text
 
 import (
+	"math"
 	"runtime"
 	"slices"
 	"strconv"
@@ -169,6 +170,16 @@ type Font struct {
 	// Ascent, Descent and LineGap are the font's vertical metrics in
 	// DIPs.
 	Ascent, Descent, LineGap float32
+	// CapHeight and XHeight are how high a flat capital letter (H) and a
+	// lowercase x reach above the baseline, in DIPs, as the font gives
+	// them; 0 when the engine doesn't know (System.Heights estimates
+	// them then).
+	CapHeight, XHeight float32
+	// ideoTop and ideoBottom are the top and the bottom of the font's
+	// ideographic em box above the baseline, once ideoKnown
+	// (ideographicBox).
+	ideoTop, ideoBottom float32
+	ideoKnown           bool
 
 	native uintptr // the engine's font
 	// data is what an engine keeps of the font in Go, which lives as long
@@ -471,3 +482,9 @@ func utf8Text(runes []rune) (text []byte, index []int) {
 	index = append(index, len(runes))
 	return text, index
 }
+
+// nearest returns the whole pixel nearest to a baseline y, halves and what
+// is a thousandth short of them down the screen, so that text moved by
+// whole pixels, which are not exact in DIPs at a scale as 1.5, stays on the
+// same pixel of what moves.
+func nearest(y float32) float32 { return float32(math.Floor(float64(y) + 0.5 + 1e-3)) }

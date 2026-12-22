@@ -54,7 +54,11 @@ type surface struct {
 	observer             js.Value
 	closed               bool
 	composing            bool
-	text                 platform.TextInputState
+	// ending tells that the textarea loses the focus a moment to end the
+	// browser's composition (endComposition): its events are not the
+	// content's.
+	ending bool
+	text   platform.TextInputState
 	// copied tells that a key copying went to the content, which the copy
 	// event that follows does not repeat.
 	copied bool
@@ -195,14 +199,20 @@ func (s *surface) listen() {
 		if !primary(e) {
 			return
 		}
+		if samples := coalescedPointerEvents(e); samples.Truthy() {
+			for i := range samples.Length() {
+				s.sendPointerSample(platform.PointerMove, samples.Index(i))
+			}
+		} else {
+			s.sendPointerSample(platform.PointerMove, e)
+		}
 		x, y := s.point(e)
-		pointer, pressure := device(e)
-		s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: x, Y: y, Mods: s.mods(e), Pointer: pointer, Pressure: pressure})
 		// A button pressed or released while another is held comes as a
 		// move, which pointerdown and pointerup leave out; the desktop's
 		// windows hear each button.
 		if kind, b, ok := chord(e.Get("button").Int(), e.Get("buttons").Int()); ok {
-			ev := platform.SurfaceEvent{Kind: kind, X: x, Y: y, Button: b, Mods: s.mods(e), Pointer: pointer, Pressure: pressure}
+			ev := pointerSample(kind, e)
+			ev.X, ev.Y, ev.Button, ev.Mods = x, y, b, s.mods(e)
 			if kind == platform.PointerDown {
 				s.downX, s.downY = x, y
 				ev.Clicks = s.clicks.Press(b, x, y, uint32(e.Get("timeStamp").Float()), platform.DefaultDoubleClick)
@@ -233,8 +243,9 @@ func (s *surface) listen() {
 		b := buttonOf(button)
 		s.downX, s.downY = x, y
 		clicks := s.clicks.Press(b, x, y, uint32(e.Get("timeStamp").Float()), platform.DefaultDoubleClick) // browsers tell no double-click settings
-		pointer, pressure := device(e)
-		s.send(platform.SurfaceEvent{Kind: platform.PointerDown, X: x, Y: y, Button: b, Clicks: clicks, Mods: s.mods(e), Pointer: pointer, Pressure: pressure})
+		ev := pointerSample(platform.PointerDown, e)
+		ev.X, ev.Y, ev.Button, ev.Clicks, ev.Mods = x, y, b, clicks, s.mods(e)
+		s.send(ev)
 	})
 	s.on(c, "pointerup", true, func(e js.Value) {
 		s.touch(e, platform.TouchUp)
@@ -246,8 +257,9 @@ func (s *surface) listen() {
 			return
 		}
 		x, y := s.point(e)
-		pointer, _ := device(e)
-		s.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: x, Y: y, Button: buttonOf(button), Mods: s.mods(e), Pointer: pointer})
+		ev := pointerSample(platform.PointerUp, e)
+		ev.X, ev.Y, ev.Button, ev.Mods = x, y, buttonOf(button), s.mods(e)
+		s.send(ev)
 	})
 	// The browser took the pointer, as a touch it scrolls or zooms the
 	// page with, or one the system took: its buttons go up with no
@@ -366,11 +378,17 @@ func (s *surface) listen() {
 	})
 
 	s.on(in, "focus", true, func(js.Value) {
+		if s.ending {
+			return
+		}
 		s.w.focused = true
 		s.w.h.Focused()
 		s.send(platform.SurfaceEvent{Kind: platform.SurfaceFocus})
 	})
 	s.on(in, "blur", true, func(js.Value) {
+		if s.ending {
+			return
+		}
 		s.w.focused = false
 		s.send(platform.SurfaceEvent{Kind: platform.SurfaceBlur})
 		s.w.h.Blurred()
@@ -395,11 +413,17 @@ func (s *surface) listen() {
 	})
 	s.on(in, "compositionstart", true, func(js.Value) { s.composing = true })
 	s.on(in, "compositionupdate", true, func(e js.Value) {
+		if s.ending {
+			return
+		}
 		t := e.Get("data").String()
 		s.send(platform.SurfaceEvent{Kind: platform.TextComposition, Text: t, Caret: utf8.RuneCountInString(t)})
 	})
 	s.on(in, "compositionend", true, func(e js.Value) {
 		s.composing = false
+		if s.ending {
+			return
+		}
 		s.send(platform.SurfaceEvent{Kind: platform.TextComposition})
 		if t := e.Get("data"); t.Type() == js.TypeString && t.String() != "" {
 			s.send(platform.SurfaceEvent{Kind: platform.TextInput, Text: t.String()})
@@ -526,6 +550,48 @@ func primary(e js.Value) bool {
 	return p.Type() != js.TypeBoolean || p.Bool()
 }
 
+// coalescedPointerEvents returns the moves the browser merged into a
+// pointermove since the last frame, oldest first, its own the last, or
+// undefined where the browser tells none.
+func coalescedPointerEvents(e js.Value) js.Value {
+	if e.Get("getCoalescedEvents").Type() != js.TypeFunction {
+		return js.Undefined()
+	}
+	samples := e.Call("getCoalescedEvents")
+	if samples.Type() != js.TypeObject || samples.Length() == 0 {
+		return js.Undefined()
+	}
+	return samples
+}
+
+// sendPointerSample sends the pointer event e as one of kind.
+func (s *surface) sendPointerSample(kind platform.SurfaceEventKind, e js.Value) {
+	x, y := s.point(e)
+	ev := pointerSample(kind, e)
+	ev.X, ev.Y, ev.Mods = x, y, s.mods(e)
+	s.send(ev)
+}
+
+// pointerSample returns an event of kind with the device, pressure, time
+// and pen angles of the pointer event e.
+func pointerSample(kind platform.SurfaceEventKind, e js.Value) platform.SurfaceEvent {
+	pointer, pressure := device(e)
+	time, tiltX, tiltY, twist := 0.0, 0, 0, 0
+	if v := e.Get("timeStamp"); v.Type() == js.TypeNumber {
+		time = v.Float()
+	}
+	if v := e.Get("tiltX"); v.Type() == js.TypeNumber {
+		tiltX = v.Int()
+	}
+	if v := e.Get("tiltY"); v.Type() == js.TypeNumber {
+		tiltY = v.Int()
+	}
+	if v := e.Get("twist"); v.Type() == js.TypeNumber {
+		twist = v.Int()
+	}
+	return platform.SurfaceEvent{Kind: kind, Pointer: pointer, Pressure: pressure, Time: time, TiltX: tiltX, TiltY: tiltY, Twist: twist}
+}
+
 // touch sends a finger's pointer event as a touch of kind, by its
 // pointerId, with the size of its contact, for the views that follow each
 // finger (platform.TouchDown): the primary finger is the pointer as well.
@@ -536,7 +602,12 @@ func (s *surface) touch(e js.Value, kind platform.SurfaceEventKind) {
 	x, y := s.point(e)
 	_, pressure := device(e)
 	w, h := contact(e)
-	s.send(platform.SurfaceEvent{Kind: kind, ID: uint64(e.Get("pointerId").Int()), X: x, Y: y, Mods: s.mods(e), Pressure: pressure, Width: w, Height: h})
+	time := 0.0
+	if v := e.Get("timeStamp"); v.Type() == js.TypeNumber {
+		time = v.Float()
+	}
+	s.send(platform.SurfaceEvent{Kind: kind, ID: uint64(e.Get("pointerId").Int()), X: x, Y: y, Mods: s.mods(e), Pressure: pressure,
+		Width: w, Height: h, Time: time})
 }
 
 // cancelEvent returns the event of a pointer the browser took (pointercancel)
@@ -682,6 +753,11 @@ func (s *surface) key(e js.Value, down bool) {
 			s.copied = true
 			return
 		}
+	}
+	if down && mods == platform.ModShift && k == platform.KeyInsert && !s.capture {
+		// Shift+Insert pastes, as Ctrl+V: the paste event brings the
+		// clipboard's text, which the content could not read itself.
+		return
 	}
 	kind := platform.KeyReleased
 	if down {
@@ -956,6 +1032,9 @@ func (s *surface) SetCursor(c platform.Cursor) {
 // the focused textarea changes, in the layout of the input's keyboard.
 // Keys of a hardware keyboard come either way.
 func (s *surface) SetTextInput(t platform.TextInputState) {
+	if s.leftComposition(t) {
+		s.endComposition()
+	}
 	if mode := inputMode(t); mode != inputMode(s.text) {
 		s.input.Call("setAttribute", "inputmode", mode)
 	}
@@ -972,6 +1051,36 @@ func (s *surface) SetTextInput(t platform.TextInputState) {
 	st.Set("left", ftoa(t.Caret.X)+"px")
 	st.Set("top", ftoa(t.Caret.Y)+"px")
 	st.Set("height", ftoa(max(t.Caret.H, 1))+"px")
+}
+
+// leftComposition reports whether the content ended what the browser
+// composes as t follows the input it was composed in: the focus left that
+// input, which committed it or gave it up.
+func (s *surface) leftComposition(t platform.TextInputState) bool {
+	if !s.composing || t.Active && t.Client == s.text.Client {
+		return false
+	}
+	if c := s.text.Client; c != nil {
+		_, marked := c.MarkedRange()
+		return !marked
+	}
+	return true
+}
+
+// endComposition ends the browser's composition, which it ends only as
+// the textarea loses the focus: else the input method goes on composing
+// the word the content committed, which the next input would get again.
+// What the browser sends meanwhile is the content's already.
+func (s *surface) endComposition() {
+	if !js.Global().Get("document").Get("activeElement").Equal(s.input) {
+		return
+	}
+	s.ending = true
+	s.input.Call("blur")
+	s.focus()
+	s.ending = false
+	s.composing = false
+	s.input.Set("value", "")
 }
 
 // inputMode returns the textarea's inputmode for t: none while nothing

@@ -7,6 +7,8 @@ final class AudioCapturePlugin: MyGoPlugin {
     private var engine: AVAudioEngine?
     private var _activeID: String?
     private var starting = false
+    private var preferredBuiltInMic = false
+    private var interruption: NSObjectProtocol?
 
     private var activeID: String? {
         get {
@@ -88,14 +90,31 @@ final class AudioCapturePlugin: MyGoPlugin {
         defer { starting = false }
         let id = (args["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
         let session = AVAudioSession.sharedInstance()
+        let builtIn = args["builtInMic"] as? Bool ?? false
         do {
-            try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetoothHFP])
-            if let devID = args["deviceId"] as? String, !devID.isEmpty,
+            try session.setCategory(.playAndRecord, mode: .measurement,
+                                    options: builtIn ? [.defaultToSpeaker] : [.defaultToSpeaker, .allowBluetoothHFP])
+            if !builtIn, let devID = args["deviceId"] as? String, !devID.isEmpty,
                let port = session.availableInputs?.first(where: { $0.uid == devID }) {
                 try session.setPreferredInput(port)
             }
             try session.setActive(true)
+            if builtIn {
+                guard let input = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else {
+                    releaseSession()
+                    reply(.failure(PluginFailure("NoDevice", "built-in microphone unavailable")))
+                    return
+                }
+                try session.setPreferredInput(input)
+                preferredBuiltInMic = true
+                guard session.currentRoute.inputs.contains(where: { $0.portType == .builtInMic }) else {
+                    releaseSession()
+                    reply(.failure(PluginFailure("NoDevice", "built-in microphone unavailable")))
+                    return
+                }
+            }
         } catch {
+            releaseSession()
             reply(.failure(PluginFailure("AudioSession", error.localizedDescription)))
             return
         }
@@ -104,7 +123,7 @@ final class AudioCapturePlugin: MyGoPlugin {
         let input = engine.inputNode
         let hwFormat = input.outputFormat(forBus: 0)
         if hwFormat.sampleRate <= 0 || hwFormat.channelCount == 0 {
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            releaseSession()
             reply(.failure(PluginFailure("NoDevice", "no audio input available")))
             return
         }
@@ -120,13 +139,13 @@ final class AudioCapturePlugin: MyGoPlugin {
             channels: reqChannels,
             interleaved: true
         ) else {
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            releaseSession()
             reply(.failure(PluginFailure("Format", "unsupported audio format")))
             return
         }
 
         guard let converter = AVAudioConverter(from: hwFormat, to: targetFmt) else {
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            releaseSession()
             reply(.failure(PluginFailure("Format", "failed to create AVAudioConverter")))
             return
         }
@@ -162,6 +181,17 @@ final class AudioCapturePlugin: MyGoPlugin {
 
         do {
             try engine.start()
+            interruption = NotificationCenter.default.addObserver(
+                forName: AVAudioSession.interruptionNotification, object: session, queue: nil
+            ) { [weak self] note in
+                guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      AVAudioSession.InterruptionType(rawValue: raw) == .began else { return }
+                self?.queue.async { [weak self] in
+                    guard let self, self.activeID == id else { return }
+                    self.stop(id, emitEnded: false)
+                    PluginHost.emit("audiocapture", "ended", ["id": id, "error": "Recording interrupted"])
+                }
+            }
             reply(.success([
                 "id": id,
                 "sampleRate": Int(targetFmt.sampleRate),
@@ -173,15 +203,28 @@ final class AudioCapturePlugin: MyGoPlugin {
         }
     }
 
+    private func releaseSession() {
+        let session = AVAudioSession.sharedInstance()
+        if preferredBuiltInMic {
+            try? session.setPreferredInput(nil)
+            preferredBuiltInMic = false
+        }
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
     private func stop(_ id: String?, emitEnded: Bool) {
         let cur = activeID
         if let id, !id.isEmpty, let cur, id != cur { return }
         activeID = nil
+        if let interruption {
+            NotificationCenter.default.removeObserver(interruption)
+            self.interruption = nil
+        }
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
             self.engine = nil
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            releaseSession()
         }
         if emitEnded, let cur {
             PluginHost.emit("audiocapture", "ended", ["id": cur])

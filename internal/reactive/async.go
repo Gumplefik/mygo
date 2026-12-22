@@ -49,12 +49,18 @@ type asyncNode interface {
 // as it stands. SetPending says a newer value is on its way, which
 // IsPending reports.
 type Async[T any] struct {
-	n     node
-	pend  node
+	n    node
+	pend node
+	// errN is the node that changes as Error does.
+	errN  node
 	value T
+	// has is whether a value landed once (Resolve).
+	has bool
 	// waiting is whether a newer value is on its way (SetPending).
 	waiting bool
-	again   func()
+	// stale is the error that Stale landed, while the value stays.
+	stale error
+	again func()
 }
 
 // NewAsync returns an Async with no value yet, belonging to the current
@@ -64,6 +70,7 @@ func NewAsync[T any]() *Async[T] {
 	a.n = node{kind: kindAsync, status: notReady}
 	a.n.self = asyncSelf[T]{a}
 	a.pend = node{kind: kindSignal}
+	a.errN = node{kind: kindSignal}
 	adopt(&a.n)
 	return a
 }
@@ -98,6 +105,9 @@ func (a *Async[T]) Peek() T { return a.value }
 // Ready reports, untracked, whether a value or an error landed.
 func (a *Async[T]) Ready() bool { return a.n.status&notReady == 0 }
 
+// Disposed reports whether the Async went with its owner.
+func (a *Async[T]) Disposed() bool { return a.n.flags&disposed != 0 }
+
 // Err returns, untracked, the error it holds, nil when none.
 func (a *Async[T]) Err() error {
 	if e := rt.errs[&a.n]; e != nil {
@@ -106,32 +116,75 @@ func (a *Async[T]) Err() error {
 	return nil
 }
 
+// Error returns the error its work failed with last, held (Reject) or
+// beside the value (Stale), nil when none, and subscribes the memo or
+// effect running to it. Reading it never stops that memo or effect.
+func (a *Async[T]) Error() error {
+	track(&a.errN)
+	if err := a.Err(); err != nil {
+		return err
+	}
+	return a.stale
+}
+
 // Resolve lands v: the Async is ready, holds no error, and no newer value
 // is on its way. What reads it runs again, even when v equals the value
 // before.
 func (a *Async[T]) Resolve(v T) {
+	if a.Disposed() {
+		return
+	}
 	a.value = v
+	a.has = true
 	a.settle(0, nil)
 }
 
 // Reject lands err in place of a value: what reads it fails with it until
 // a value lands. The value before stays, for Peek.
 func (a *Async[T]) Reject(err error) {
+	if a.Disposed() {
+		return
+	}
 	a.settle(errored, &AsyncError{Err: err})
 }
 
-func (a *Async[T]) settle(st status, err *AsyncError) {
-	if a.n.flags&disposed != 0 {
+// Stale lands err beside the value, which stays: what reads the value
+// keeps it, no newer value is on its way, and Error reports err until a
+// value lands. Before a first value, or while it holds an error, there is
+// no value to keep: Stale is Reject.
+func (a *Async[T]) Stale(err error) {
+	if a.Disposed() {
 		return
 	}
+	if !a.has || a.n.status&(notReady|errored) != 0 {
+		a.Reject(err)
+		return
+	}
+	defer batched()()
+	a.SetPending(false)
+	a.stale = err
+	changed(&a.errN)
+}
+
+// batched holds what writes wake until the function it returns runs,
+// as Batch does.
+func batched() func() {
 	rt.batch++
-	defer func() {
+	return func() {
 		rt.batch--
 		if rt.batch == 0 && rt.computing == 0 {
 			flush()
 		}
-	}()
+	}
+}
+
+func (a *Async[T]) settle(st status, err *AsyncError) {
+	defer batched()()
 	a.SetPending(false)
+	if a.n.status&errored != 0 || a.stale != nil || err != nil {
+		a.stale = nil
+		changed(&a.errN)
+	}
 	if a.n.status&errored != 0 {
 		delete(rt.errs, &a.n)
 	}
@@ -154,15 +207,17 @@ func (a *Async[T]) Retrying() {
 	if a.n.status&errored == 0 || a.n.flags&disposed != 0 {
 		return
 	}
+	defer batched()()
 	delete(rt.errs, &a.n)
 	a.n.status = a.n.status&^errored | notReady
+	changed(&a.errN)
 	changed(&a.n)
 }
 
 // SetPending says whether a newer value is on its way: IsPending reports
 // it, and wakes what asked as it changes.
 func (a *Async[T]) SetPending(on bool) {
-	if a.waiting != on {
+	if !a.Disposed() && a.waiting != on {
 		a.waiting = on
 		changed(&a.pend)
 	}

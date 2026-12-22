@@ -29,6 +29,12 @@ editor.DiffView(diff).Style(s.Grow(1), s.Width(s.Fill))
 
 不可编辑的空的一侧不显示任何行（与 `git diff` 的计数方式一致）。比较行时连同末尾的换行符一起比较，缺少末尾换行符时标记 `"No newline at end of file"`。`Editable` 的差异会保留末尾换行符之后的空行，以便通过键入追加行。
 
+## 空白比较
+
+设置 `IgnoreWhitespace: true` 后，行匹配会忽略行内的 ASCII 空白。重新缩进的代码块中，仅涉及空白的编辑在视图、`Hunks()` 和 `Stats()` 中按未更改处理。展开这些行时，两侧仍显示各自的原始文本。更改行内的高亮也不包含更改词前后的空白。新增或删除的行，以及只读视图中的文件末尾换行差异，仍会参与比较。
+
+在缩进影响语法的语言中，或在字符串内部，空白变化可能改变程序行为。应用可以让审查者在默认的精确比较与此模式之间切换。视图挂载后修改 `diff.IgnoreWhitespace` 并调用 `diff.Refresh()` 即可。Revert 和 Keep 会复制当前差异块的原始行，包括其中的空白。`SetPatch` 加载的局部补丁遵循补丁给出的更改。用 `SetPatchFiles` 加载完整文件时，切换模式会重新比较缓冲区。
+
 ## 布局
 
 - `Layout`：`editor.DiffSplit`（旧文本在左，新文本在右，一起滚动）或 `editor.DiffUnified`（删除的行在其更改上方行内显示）。
@@ -43,7 +49,7 @@ editor.DiffView(diff).Style(s.Grow(1), s.Width(s.Fill))
 
 ## 编辑与审查
 
-设置 `Editable: true` 后，新文本一侧可以像代码编辑器一样编辑，每次按键都会更新差异。Cmd+F8 / Shift+Cmd+F8（macOS 以外为 Alt+F5 / Shift+Alt+F5）在更改之间跳转，`GoToHunk` 也一样。
+设置 `Editable: true` 后，新文本一侧可以像代码编辑器一样编辑，每次按键都会更新差异。`EditableOriginal: true` 让分栏视图的旧文本一侧也可以编辑，适合比较两段用户都会输入的文本的工具；统一视图中的旧行仍然只读。Cmd+F8 / Shift+Cmd+F8（macOS 以外为 Alt+F5 / Shift+Alt+F5）在更改之间跳转，`GoToHunk` 也一样。
 
 - `HunkActions: true` 在悬停或活动的差异块上显示 Revert 和 Keep 按钮（`Revert(i)` 在 `New` 中恢复旧的行；`Accept(i)` 把新的行复制到 `Old` 中）。
 - `LineSelection: true` 允许通过单击、Shift 单击或拖动行号选择一个 `DiffLineRange`，由 `OnLineSelection` 报告，并可通过 `SelectedLines`、`SetSelectedLines` 和 `DraggingLines` 读取和设置。单击唯一选中的行号会清除选择，`OnLineSelection` 以零值 `DiffLineRange` 报告（此时 `SelectedLines` 返回 false）；`SetSelectedLines` 不报告。
@@ -196,9 +202,9 @@ if err := os.WriteFile("notes.patch", []byte(p.Format()), 0o644); err != nil {
 辅助技术把每一侧看作一个文本框（`"Old text"` 和 `"New text"`），把分栏的分隔条看作 `RoleSplitter`（`"Divider"`），并把每个可见的行看作一个独立的无障碍节点，以行号描述：新增的行为 `ui.RoleInsertion`，删除的行为 `ui.RoleDeletion`，未更改的行为 `ui.RoleText`。分隔条和差异块的操作按钮以窗口的语言命名：
 
 ```go
-for _, a := range tt.Access().Nodes {
+for _, a := range tt.AccessAll() {
 	if a.Role == ui.RoleInsertion {
-		fmt.Println("added:", a.Description, a.Label)
+		fmt.Println("added:", a.Description, a.Name)
 	}
 }
 ```

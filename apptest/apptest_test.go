@@ -4,12 +4,27 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/apptest"
 )
+
+// mainHelper, when set by a test file, handles subprocess helper modes
+// before TestMain enters apptest.Run.
+var mainHelper func() (int, bool)
+
+// TestMain runs the tests inside the app, on the fake desktop.
+func TestMain(m *testing.M) {
+	if mainHelper != nil {
+		if code, ok := mainHelper(); ok {
+			os.Exit(code)
+		}
+	}
+	os.Exit(apptest.Run(m))
+}
 
 // start resets what the fake desktop recorded and opens the app's inbox,
 // which the test leaves behind closed.
@@ -179,6 +194,73 @@ func TestOpenedURLs(t *testing.T) {
 	}
 }
 
+func TestRevealed(t *testing.T) {
+	apptest.Reset()
+	dir := t.TempDir()
+	apptest.FailReveals(os.ErrPermission)
+	t.Cleanup(func() { apptest.FailReveals(nil) })
+	if err := mygo.Shell.RevealItem(dir); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("RevealItem = %v, want permission denied", err)
+	}
+	// The old call still takes a path as given and ignores errors.
+	var show func(string) = mygo.Shell.ShowItemInFolder
+	show("missing")
+	want := []string{dir, "missing"}
+	got := apptest.Revealed()
+	if !slices.Equal(got, want) {
+		t.Fatalf("revealed %q, want %q", got, want)
+	}
+	got[0] = "changed"
+	if !slices.Equal(apptest.Revealed(), want) {
+		t.Error("changing the returned paths changed the record")
+	}
+	apptest.Reset()
+	if got := apptest.Revealed(); len(got) != 0 {
+		t.Errorf("revealed %q after Reset", got)
+	}
+}
+
+func TestLaunches(t *testing.T) {
+	apptest.Reset()
+	app := mygo.InstalledApp{Path: "editor"}
+	if err := mygo.Shell.LaunchApp(app); err != nil {
+		t.Fatal(err)
+	}
+	if err := mygo.Shell.LaunchAppWithOptions(app, mygo.LaunchOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	opts := mygo.LaunchOptions{Args: []string{"a b", ""}, Env: []string{"LANG=C"}, Dir: "docs"}
+	if err := mygo.Shell.LaunchAppWithOptions(app, opts); err != nil {
+		t.Fatal(err)
+	}
+	opts.Args[0], opts.Env[0] = "changed", "LANG=changed"
+	if err := mygo.Shell.LaunchAppWithOptions(app, mygo.LaunchOptions{Env: []string{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mygo.Shell.LaunchExecutable("helper", mygo.LaunchOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	want := []apptest.Launch{
+		{Path: app.Path},
+		{Path: app.Path},
+		{Path: app.Path, NewProcess: true, Options: mygo.LaunchOptions{Args: []string{"a b", ""}, Env: []string{"LANG=C"}, Dir: "docs"}},
+		{Path: app.Path, NewProcess: true, Options: mygo.LaunchOptions{Env: []string{}}},
+		{Path: "helper", NewProcess: true},
+	}
+	got := apptest.Launches()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("launches = %#v, want %#v", got, want)
+	}
+	got[2].Options.Args[0], got[2].Options.Env[0] = "changed", "LANG=changed"
+	if !reflect.DeepEqual(apptest.Launches(), want) {
+		t.Error("Launches shared its slices with the caller")
+	}
+	apptest.Reset()
+	if got := apptest.Launches(); len(got) != 0 {
+		t.Errorf("launches after Reset = %+v", got)
+	}
+}
+
 // TestWindowsClosed: a window closed is still one the app created, and
 // the app keeps running without windows.
 func TestWindowsClosed(t *testing.T) {
@@ -191,4 +273,10 @@ func TestWindowsClosed(t *testing.T) {
 	if got := apptest.Windows(); len(got) != 2 || got[1] != b.inbox {
 		t.Errorf("windows %v after the last closed", got)
 	}
+}
+
+// TestInstallIdempotent verifies Install is a no-op once the fake desktop
+// is already installed.
+func TestInstallIdempotent(t *testing.T) {
+	apptest.Install()
 }
